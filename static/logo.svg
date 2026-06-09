@@ -1,4 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <circle cx="32" cy="32" r="30" fill="none" stroke="white" stroke-width="3"/>
-  <text x="32" y="41" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-size="26" font-weight="700" fill="white" letter-spacing="-1">db</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Cinema Paradiso">
+  <defs>
+    <linearGradient id="gold" x1="12" y1="8" x2="54" y2="58" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F7D57A"/>
+      <stop offset="0.46" stop-color="#D4AF37"/>
+      <stop offset="1" stop-color="#8C6418"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="1.6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="5" y="5" width="54" height="54" rx="10" fill="#0A0A0B" stroke="url(#gold)" stroke-width="2"/>
+  <circle cx="28" cy="29" r="17" fill="none" stroke="url(#gold)" stroke-width="4" filter="url(#glow)"/>
+  <circle cx="28" cy="29" r="4" fill="url(#gold)"/>
+  <circle cx="28" cy="15" r="4.4" fill="#D4AF37"/>
+  <circle cx="41" cy="24" r="4.4" fill="#D4AF37"/>
+  <circle cx="36" cy="40" r="4.4" fill="#D4AF37"/>
+  <circle cx="20" cy="40" r="4.4" fill="#D4AF37"/>
+  <circle cx="15" cy="24" r="4.4" fill="#D4AF37"/>
+  <path d="M42 38L55 49V58L38 46Z" fill="url(#gold)" opacity="0.92"/>
 </svg>
