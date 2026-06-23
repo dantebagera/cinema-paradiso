@@ -14,13 +14,21 @@ Everything runs on your machine. No cloud account. No subscription. No remote da
 
 ### Home Command Center
 
-### Library Movie View
+### Library
 
-### Library File View
+### Cleanup
 
 ### Discover Movies
 
 ### Browse Indexers
+
+### Ask AI
+
+### Downloads
+
+### Help
+
+### Settings
 
 ### Styleguide
 
