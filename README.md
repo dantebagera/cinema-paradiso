@@ -16,13 +16,21 @@ Everything runs on your machine. No cloud account. No subscription. No remote da
 
 ### Library
 
+### Library File View
+
+### Movie Lists
+
 ### Cleanup
+
+### Identity Review
 
 ### Discover Movies
 
 ### Browse Indexers
 
 ### Ask AI
+
+### AI Control
 
 ### Downloads
 
