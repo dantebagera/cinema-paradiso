@@ -1,11 +1,14 @@
 {
   "name": "cinema-paradiso-frontend",
   "private": true,
-  "version": "3.0.0-beta.2",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
+    "predev": "node tools/check_ui_reuse.mjs",
     "dev": "vite --host 127.0.0.1",
+    "prebuild": "node tools/check_ui_reuse.mjs",
     "build": "vite build",
+    "check:ui-reuse": "node tools/check_ui_reuse.mjs",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
