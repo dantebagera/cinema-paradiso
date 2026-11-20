@@ -1,10 +1,11 @@
 """Canonical TV identities, local versions and episode-only progress."""
 from datetime import date
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 import time
 import uuid
@@ -21,6 +22,27 @@ def released(value, today=None):
         return date.fromisoformat(str(value)[:10]) <= (today or date.today())
     except (TypeError, ValueError):
         return False
+
+
+_JSON_DIGITS = bytes.maketrans(b'0123456789', b'0000000000')
+
+
+def _needs_python_json(raw):
+    """SQLite accepts some invalid UTF-8, trailing NULs and different numeric/depth limits.
+
+    Use the original decoder for inputs that could reach those differences.
+    Brackets and digits inside strings may conservatively take the same path.
+    """
+    if b'\0' in raw or raw.count(b'{') + raw.count(b'[') >= min(256, sys.getrecursionlimit() // 2):
+        return True
+    if not raw.isascii():
+        try:
+            raw.decode('utf-8')
+        except UnicodeDecodeError:
+            return True
+    get_limit = getattr(sys, 'get_int_max_str_digits', None)
+    limit = get_limit() if get_limit else 0
+    return bool(limit and len(raw) > limit and b'0' * (limit + 1) in raw.translate(_JSON_DIGITS))
 
 
 EPISODE_STATE_INPUTS = ('id', 'series_id', 'season_number', 'episode_number', 'title', 'air_date',
@@ -71,59 +93,115 @@ class TVCatalogRepository:
         self.store = TVCatalogStore(path)
         self.clock = clock
 
-    def library_read_context(self):
+    @staticmethod
+    def _series_query(db, sql, column, ids, *, suffix='', where=False):
+        if ids is None:
+            return db.execute(sql + suffix)
+        placeholders = ','.join('?' for _ in ids)
+        conjunction = ' AND ' if where else ' WHERE '
+        return db.execute(f'{sql}{conjunction}{column} IN ({placeholders}){suffix}', ids)
+
+    def library_read_context(self, *, tmdb_ids=None):
+        """Materialize a standalone snapshot for Discover and full-context callers."""
+        if tmdb_ids is not None:
+            tmdb_ids = tuple(tmdb_ids)
+            if not tmdb_ids:
+                return TVLibraryReadContext(date.today())
+        with self.library_snapshot(tmdb_ids=tmdb_ids) as (db, context):
+            if context.series_records:
+                self.load_display_facts(db, context, None if tmdb_ids is None else tuple(context.series_records), cards=False)
+        return context
+
+    @contextmanager
+    def library_snapshot(self, *, tmdb_ids=None, cards=False, person_filter=False, ordered_bindings=True):
+        """Keep filtering and selected display reads on one SQLite snapshot."""
         context = TVLibraryReadContext(date.today())
+        ids = None if tmdb_ids is None else tuple(dict.fromkeys(tmdb_ids))
         with self.store.connection() as db:
             db.execute('BEGIN')
-            for row in db.execute('SELECT * FROM series'):
+            db.create_function('needs_python_json', 1, _needs_python_json)
+            # Large persisted credit lists are only searchable for a person criterion.
+            metadata = 'metadata'
+            if cards and not person_filter:
+                metadata = ("CASE WHEN typeof(metadata)='text' AND json_valid(metadata) AND NOT needs_python_json(CAST(metadata AS BLOB)) "
+                            "THEN json_remove(metadata,'$.credits','$.cast') "
+                            "ELSE metadata END")
+            for row in self._series_query(db, f'SELECT id,tmdb_id,title,updated_at,{metadata} AS metadata FROM series',
+                                          'tmdb_id', ids):
                 context.series_records[row['id']] = {**dict(row), 'metadata': json.loads(row['metadata'])}
-            context.curation = {r['series_id']: r['watchlisted'] for r in db.execute('SELECT * FROM series_curation')}
-            for row in db.execute('SELECT e.*,p.position_ms,p.duration_ms,p.completed,p.last_played,p.file_id AS selected_file_id '
-                                  'FROM episodes e LEFT JOIN playback_progress p ON p.episode_id=e.id '
-                                  'ORDER BY e.series_id,e.season_number,e.episode_number'):
-                # Keep existing malformed-metadata failures without retaining the decoded payload.
-                self._episode_overview(row['metadata'])
-                context.episode_rows.setdefault(row['series_id'], []).append({key: row[key] for key in EPISODE_STATE_INPUTS})
-            row = None
-            for row in db.execute('SELECT b.*,f.* FROM episode_file_bindings b JOIN media_files f ON f.id=b.file_id '
-                                  'JOIN episodes e ON e.id=b.episode_id ORDER BY b.episode_id,b.file_id'):
+            series_ids = None if ids is None else tuple(context.series_records)
+            if not context.series_records:
+                yield db, context
+                return
+
+            def read(sql, column='series_id', *, suffix='', where=False):
+                return self._series_query(db, sql, column, series_ids, suffix=suffix, where=where)
+
+            context.curation = {r['series_id']: r['watchlisted'] for r in read('SELECT * FROM series_curation')}
+            # Validate persisted episode objects without unpacking every overview
+            # and guest list. The original decoder handles exceptional inputs.
+            episodes = read(
+                'SELECT e.id,e.series_id,e.season_number,e.episode_number,e.title,e.air_date,e.reconciliation_required,'
+                'p.position_ms,p.duration_ms,p.completed,p.last_played,p.file_id AS selected_file_id,'
+                "CASE WHEN typeof(e.metadata)='text' AND json_valid(e.metadata) AND NOT needs_python_json(CAST(e.metadata AS BLOB)) "
+                "THEN CASE WHEN json_type(e.metadata)!='object' THEN e.metadata END "
+                'ELSE e.metadata END AS invalid_metadata FROM episodes e '
+                'LEFT JOIN playback_progress p ON p.episode_id=e.id', 'e.series_id',
+                suffix=' ORDER BY e.series_id,e.season_number,e.episode_number')
+            for row in episodes:
+                if row['invalid_metadata'] is not None:
+                    self._episode_overview(row['invalid_metadata'])
+                context.episode_rows.setdefault(row['series_id'], []).append(row)
+            for row in read('SELECT b.*,f.* FROM episode_file_bindings b JOIN media_files f ON f.id=b.file_id '
+                            'JOIN episodes e ON e.id=b.episode_id', 'e.series_id', suffix=' ORDER BY b.episode_id,b.file_id'):
                 value = dict(row)
                 value['facts'] = json.loads(value['facts'])
                 context.versions.setdefault(row['episode_id'], []).append(value)
-            # Preserve the original local_rows join's encounter order independently of episode chronology.
-            for row in db.execute('SELECT e.id AS episode_id,e.series_id,e.air_date,f.* FROM episodes e '
-                                  'JOIN episode_file_bindings b ON b.episode_id=e.id JOIN media_files f ON f.id=b.file_id'):
-                context.source_order.append((row['episode_id'], row['series_id'], row['id']))
-            row = None
-            context.hydration_records = {r['series_id']: dict(r) for r in db.execute('SELECT * FROM series_hydration')}
-            context.pending_review_counts = {r[0]: r[1] for r in db.execute(
+            if ordered_bindings:
+                # Full local facts expose the historical join's encounter order.
+                for row in read('SELECT e.id AS episode_id,e.series_id,f.id FROM episodes e '
+                                'JOIN episode_file_bindings b ON b.episode_id=e.id JOIN media_files f ON f.id=b.file_id',
+                                'e.series_id'):
+                    context.source_order.append(tuple(row))
+            context.hydration_records = {r['series_id']: dict(r) for r in read('SELECT * FROM series_hydration')}
+            context.pending_review_counts = {r[0]: r[1] for r in read(
                 "SELECT CAST(json_extract(payload,'$.series_id') AS INTEGER),COUNT(*) FROM ingestion_candidates "
-                "WHERE state='needs_review' GROUP BY CAST(json_extract(payload,'$.series_id') AS INTEGER)")}
-            context.watched_action_ids = {r[0] for r in db.execute('SELECT series_id FROM series_watched_actions')}
-            context.cursor_records = {r['series_id']: {'episode_id': r['episode_id'], 'played_at': r['played_at']}
-                                      for r in db.execute('SELECT * FROM series_viewing_cursor')}
-            # Keep the standalone legacy query's per-series ordering, including its existing ties.
-            for row in db.execute('SELECT s.id AS series_id,p.episode_id,p.last_played AS played_at FROM series s '
-                                  'JOIN playback_progress p ON p.episode_id=(SELECT p2.episode_id FROM playback_progress p2 '
-                                  'JOIN episodes e ON e.id=p2.episode_id WHERE e.series_id=s.id AND p2.file_id IS NOT NULL '
-                                  'ORDER BY p2.last_played DESC LIMIT 1)'):
-                context.cursor_records.setdefault(row['series_id'], {'episode_id': row['episode_id'], 'played_at': row['played_at']})
-            context.poster_timestamps = {r[0]: r[1] for r in db.execute('SELECT series_id,updated_at FROM series_poster_overrides')}
-            for row in db.execute('SELECT c.series_id,p.tmdb_id,p.name,c.role FROM people p JOIN series_credits c ON c.person_id=p.id ORDER BY p.id'):
+                "WHERE state='needs_review'", "CAST(json_extract(payload,'$.series_id') AS INTEGER)",
+                where=True, suffix=" GROUP BY CAST(json_extract(payload,'$.series_id') AS INTEGER)")}
+            context.watched_action_ids = {r[0] for r in read('SELECT series_id FROM series_watched_actions')}
+            context.assigned_ids = {r[0] for r in read('SELECT DISTINCT series_id FROM tv_path_assignments')}
+            for versions in context.versions.values():
+                for value in versions:
+                    path = value['path']
+                    if path not in context.path_exists:
+                        context.path_exists[path] = Path(path).is_file()
+                    value['available'] = bool(value['available'] and context.path_exists[path])
+            for rows in context.episode_rows.values():
+                for index, row in enumerate(rows):
+                    rows[index] = self._assemble_episode_state(row, context.versions.get(row['id'], []), today=context.today)
+            yield db, context
+
+    def load_display_facts(self, db, context, series_ids, *, cards):
+        """Only the chosen identities need cursor, poster or legacy cast records."""
+        if series_ids is not None and not series_ids:
+            return
+
+        def read(sql, column='series_id', *, suffix=''):
+            return self._series_query(db, sql, column, series_ids, suffix=suffix)
+        context.cursor_records = {r['series_id']: {'episode_id': r['episode_id'], 'played_at': r['played_at']}
+                                  for r in read('SELECT * FROM series_viewing_cursor')}
+        for row in read('SELECT s.id AS series_id,p.episode_id,p.last_played AS played_at FROM series s '
+                        'JOIN playback_progress p ON p.episode_id=(SELECT p2.episode_id FROM playback_progress p2 '
+                        'JOIN episodes e ON e.id=p2.episode_id WHERE e.series_id=s.id AND p2.file_id IS NOT NULL '
+                        'ORDER BY p2.last_played DESC LIMIT 1)', 's.id'):
+            context.cursor_records.setdefault(row['series_id'], {'episode_id': row['episode_id'], 'played_at': row['played_at']})
+        context.poster_timestamps = {r[0]: r[1] for r in read('SELECT series_id,updated_at FROM series_poster_overrides')}
+        if not cards:
+            for row in read('SELECT c.series_id,p.tmdb_id,p.name,c.role FROM people p JOIN series_credits c ON c.person_id=p.id',
+                            'c.series_id', suffix=' ORDER BY p.id'):
                 cast = context.legacy_cast.setdefault(row['series_id'], [])
                 if len(cast) < 30:
                     cast.append({'tmdb_id': row['tmdb_id'], 'name': row['name'], 'role': row['role']})
-            context.assigned_ids = {r[0] for r in db.execute('SELECT DISTINCT series_id FROM tv_path_assignments')}
-        for versions in context.versions.values():
-            for value in versions:
-                path = value['path']
-                if path not in context.path_exists:
-                    context.path_exists[path] = Path(path).is_file()
-                value['available'] = bool(value['available'] and context.path_exists[path])
-        for rows in context.episode_rows.values():
-            for index, row in enumerate(rows):
-                rows[index] = self._assemble_episode_state(row, context.versions.get(row['id'], []), today=context.today)
-        return context
 
     def library_episode_rows(self, series_id, season=None, *, limit=None, offset=0, read_context):
         rows = read_context.episode_rows.get(series_id, [])
@@ -612,23 +690,26 @@ class TVCatalogRepository:
         return {'watched': bool(watched), 'changed': changed}
 
     @staticmethod
-    def _assemble_series(row, metadata, poster_timestamp, watchlisted, legacy_cast):
+    def _assemble_series(row, metadata, poster_timestamp, watchlisted, legacy_cast, fields=None):
+        if fields is not None:
+            metadata = {key: metadata[key] for key in fields if key in metadata}
         result = {**metadata, 'id': row['id'], 'tmdb_id': row['tmdb_id'], 'title': row['title']}
         if poster_timestamp is not None:
             result['provider_poster_url'] = result.get('poster_url', '')
             result['poster_url'] = f'/api/tv/series/{row["id"]}/poster?v={int(poster_timestamp)}'
             result['poster_override'] = True
         result['watchlisted'] = bool(watchlisted)
-        result['cast'] = result.get('credits') if 'credits' in result else [dict(p) for p in legacy_cast]
+        if fields is None:
+            result['cast'] = result.get('credits') if 'credits' in result else [dict(p) for p in legacy_cast]
         return result
 
-    def series(self, series_id, *, read_context=None):
+    def series(self, series_id, *, read_context=None, fields=None):
         if read_context is not None:
             row = read_context.series_records.get(series_id)
             if row is None:
                 raise LookupError('Series not found')
             return self._assemble_series(row, row['metadata'], read_context.poster_timestamps.get(series_id),
-                                         read_context.curation.get(series_id), read_context.legacy_cast.get(series_id, []))
+                                         read_context.curation.get(series_id), read_context.legacy_cast.get(series_id, []), fields)
         with self.store.connection() as db:
             row = db.execute('SELECT * FROM series WHERE id=?', (series_id,)).fetchone()
             if not row:
@@ -636,8 +717,8 @@ class TVCatalogRepository:
             metadata = json.loads(row['metadata'])
             poster = db.execute('SELECT updated_at FROM series_poster_overrides WHERE series_id=?', (series_id,)).fetchone()
             curated = db.execute('SELECT watchlisted FROM series_curation WHERE series_id=?', (series_id,)).fetchone()
-            cast = [] if 'credits' in metadata else db.execute('SELECT p.tmdb_id,p.name,c.role FROM people p JOIN series_credits c ON c.person_id=p.id WHERE c.series_id=? ORDER BY p.id LIMIT 30', (series_id,)).fetchall()
-            return self._assemble_series(row, metadata, poster[0] if poster else None, curated and curated[0], cast)
+            cast = [] if fields is not None or 'credits' in metadata else db.execute('SELECT p.tmdb_id,p.name,c.role FROM people p JOIN series_credits c ON c.person_id=p.id WHERE c.series_id=? ORDER BY p.id LIMIT 30', (series_id,)).fetchall()
+            return self._assemble_series(row, metadata, poster[0] if poster else None, curated and curated[0], cast, fields)
 
     def episode(self, episode_id):
         with self.store.connection() as db:

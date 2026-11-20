@@ -7,9 +7,7 @@ import { toYouTubeEmbedUrl } from '../utils/appUtils.js';
 import { useAIProvider } from '../features/ai/AIProviderContext.jsx';
 import useAIJob from '../features/ai/useAIJob.js';
 import { jobIsRunning } from '../features/ai/aiClient.js';
-import StreamSourceList from './StreamSourceList.jsx';
-
-const duration = seconds => `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, '0')}`;
+import YouTubeVideoResults, { formatVideoDuration as duration } from './YouTubeVideoResults.jsx';
 
 export default function YouTubeMovieSource({ movie, Player }) {
   const [result, setResult] = useState(null);
@@ -100,10 +98,7 @@ export default function YouTubeMovieSource({ movie, Player }) {
     </> : <div className="stream-source-stage">
       {result?.candidates.length > 0 && <>
         <p className="stream-source-status">{result.candidates.length} possible matches within ±5% of runtime. Choose a video to check the movie.</p>
-        <StreamSourceList disabled={busy} onChoose={setVideo} items={result.candidates.map(candidate => ({
-          id: candidate.video_id, value: candidate, title: candidate.title, actionLabel: `Play ${candidate.title}`,
-          detail: `${candidate.channel_title || 'YouTube'} · ${duration(candidate.duration_seconds)}${candidate.embeddable === false ? ' · Opens on YouTube' : ''}`,
-        }))} />
+        <YouTubeVideoResults videos={result.candidates} disabled={busy} onChoose={setVideo} />
       </>}
       {result && !busy && !result.candidates.length && !failure && <p className="stream-source-status">No videos matched the ±5% runtime range in these results.</p>}
       {result && !result.has_more && <p className="stream-source-status">No more results for the current queries. You can use GPT to try different queries.</p>}

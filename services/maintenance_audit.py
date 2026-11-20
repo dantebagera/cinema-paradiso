@@ -68,13 +68,13 @@ def _metadata_hint(item):
     return "No accepted movie identity is stored for this file."
 
 
-def _item_from_candidate(candidate):
-    record = dict(candidate.get("raw_json") or {})
-    plex = dict(candidate.get("plex_json") or {})
-    manual = dict(candidate.get("manual_json") or {})
-    tmdb = dict(candidate.get("tmdb_json") or {})
+def _copy_facts(candidate):
+    """Fields used to group copies and compare their catalog resolution."""
+    record = candidate.get("raw_json") or {}
+    plex = candidate.get("plex_json") or {}
+    manual = candidate.get("manual_json") or {}
+    tmdb = candidate.get("tmdb_json") or {}
     path = _text(candidate.get("path") or record.get("path"))
-    filename = _text(record.get("filename")) or os.path.basename(path)
     title = _text(
         candidate.get("identity_title")
         or record.get("identity_title")
@@ -93,15 +93,39 @@ def _item_from_candidate(candidate):
         or tmdb.get("year")
         or record.get("parsed_year")
     )
+    state = _identity_state(candidate, record)
+    resolution = _text(candidate.get("resolution") or record.get("resolution")) or "Unknown"
+    return {
+        "path": path,
+        "title": title,
+        "year": year,
+        "parsed_title": _text(record.get("parsed_title")),
+        "parsed_year": _text(record.get("parsed_year")),
+        "plex_title": _text(plex.get("plex_title")),
+        "plex_year": _text(plex.get("plex_year")),
+        "tmdb_id": _text(candidate.get("tmdb_id") or record.get("tmdb_id") or manual.get("tmdb_id") or plex.get("tmdb_id")),
+        "imdb_id": _text(candidate.get("imdb_id") or record.get("imdb_id") or manual.get("imdb_id") or plex.get("imdb_id")),
+        "identity_status": state,
+        "metadata_accepted": bool(candidate.get("metadata_accepted") or record.get("metadata_accepted") or state == "accepted"),
+        "resolution": resolution,
+        "resolution_rank": RESOLUTION_RANK.get(resolution, 0),
+    }
+
+
+def _item_from_candidate(candidate, copy):
+    record = candidate.get("raw_json") or {}
+    plex = candidate.get("plex_json") or {}
+    manual = candidate.get("manual_json") or {}
+    path, title, year = copy["path"], copy["title"], copy["year"]
+    filename = _text(record.get("filename")) or os.path.basename(path)
     library_root = _text(candidate.get("library_root") or record.get("library_root"))
     try:
         depth = len(os.path.relpath(path, library_root).split(os.sep)) - 1 if library_root else 0
     except ValueError:
         depth = 0
     verification = verify_catalog_identity(candidate)
-    identity_state = _identity_state(candidate, record)
     identity_conflict = verification["classification"] == "hard_conflict"
-    metadata_accepted = bool(candidate.get("metadata_accepted") or record.get("metadata_accepted") or identity_state == "accepted")
+    metadata_accepted = copy["metadata_accepted"]
     metadata_status = (
         "conflict"
         if identity_conflict
@@ -109,7 +133,7 @@ def _item_from_candidate(candidate):
         if metadata_accepted and verification["classification"] == "unverified"
         else "accepted"
         if metadata_accepted
-        else identity_state
+        else copy["identity_status"]
     )
     observations = verification.get("observations") or {}
     observed = observations.get("parsed") or observations.get("plex") or {}
@@ -121,18 +145,13 @@ def _item_from_candidate(candidate):
     if not isinstance(audio_tracks, list):
         audio_tracks = []
     item = {
-        "path": path,
+        **copy,
         "filename": filename,
         "library_root": library_root,
-        "title": title,
-        "year": year,
         "suggested_title": _text(observed.get("title")) or title,
         "suggested_year": _text(observed.get("year")) or year,
         "accepted_title": title,
         "accepted_year": year,
-        "parsed_title": _text(record.get("parsed_title")),
-        "parsed_year": _text(record.get("parsed_year")),
-        "resolution": _text(candidate.get("resolution") or record.get("resolution")) or "Unknown",
         "rip_source": _text(candidate.get("rip_source") or record.get("rip_source")) or "Unknown",
         "size": int(candidate.get("size") or record.get("size") or 0),
         "video_width": int(candidate.get("video_width") or record.get("video_width") or 0),
@@ -156,16 +175,10 @@ def _item_from_candidate(candidate):
         "classifier_version": int(candidate.get("classifier_version") or record.get("classifier_version") or 0),
         "probe_status": _text(candidate.get("probe_status") or record.get("probe_status")) or "unprobed",
         "probe_error": _text(candidate.get("probe_error") or record.get("probe_error")),
-        "tmdb_id": _text(candidate.get("tmdb_id") or record.get("tmdb_id") or manual.get("tmdb_id") or plex.get("tmdb_id")),
-        "imdb_id": _text(candidate.get("imdb_id") or record.get("imdb_id") or manual.get("imdb_id") or plex.get("imdb_id")),
         "plex_guid": _text(candidate.get("plex_guid") or record.get("plex_guid") or manual.get("plex_guid") or plex.get("plex_guid")),
-        "plex_title": _text(plex.get("plex_title")),
-        "plex_year": _text(plex.get("plex_year")),
         "plex_matched": bool(plex),
         "rating_key": _text(candidate.get("plex_rating_key") or record.get("plex_rating_key") or plex.get("rating_key")),
         "metadata_status": metadata_status,
-        "metadata_accepted": metadata_accepted,
-        "identity_status": identity_state,
         "identity_conflict": identity_conflict,
         "identity_verified": verification["classification"] == "verified",
         "verification_status": verification["classification"],
@@ -179,7 +192,6 @@ def _item_from_candidate(candidate):
     }
     item["size_human"] = format_size(item["size"])
     item["file_size"] = item["size_human"]
-    item["resolution_rank"] = RESOLUTION_RANK.get(item["resolution"], 0)
     item["rip_rank"] = RIP_RANK.get(item["rip_source"], -3)
     item["quality_display"] = quality_display(item)
     item["metadata_hint"] = _metadata_hint(item)
@@ -873,9 +885,8 @@ def _sample_clip_keeper(candidate, files):
     return max(keepers, key=lambda file: (int(file["duration_ms"]), int(file["size"]))) if keepers else None
 
 
-def _duplicate_groups(items):
+def _duplicate_groups(grouped_items):
     groups = []
-    grouped_items = _split_bulk_plex_groups(group_identity_records(items))
     for files in grouped_items:
         if len(files) < 2:
             continue
@@ -1219,24 +1230,53 @@ def _duplicate_groups(items):
     return sorted(groups, key=lambda group: group["title"].lower())
 
 
+def _catalog_copies(candidates):
+    for candidate in candidates:
+        copy = _copy_facts(candidate)
+        if copy["path"]:
+            yield candidate, copy
+
+
+def _copy_groups(items):
+    return _split_bulk_plex_groups(group_identity_records(items))
+
+
+def _upgrade_items(items, groups, prepare_verification=None):
+    minimum = RESOLUTION_RANK["1080p"]
+    covered_paths = {
+        member["path"]
+        for group in groups
+        if len(group) > 1 and any(member["resolution_rank"] >= minimum for member in group)
+        for member in group
+    }
+    possible = [
+        item for item in items
+        if item["metadata_accepted"] and item["resolution_rank"] < minimum
+        and item["path"] not in covered_paths
+    ]
+    if prepare_verification and possible:
+        prepare_verification(possible)
+    return [item for item in possible if item["verification_status"] == "verified"]
+
+
+def maintenance_upgrade_paths(candidates, load_fingerprints):
+    """Verify only files that could still qualify after comparing their copies."""
+    items = [dict(copy, candidate=candidate) for candidate, copy in _catalog_copies(candidates)]
+    def verify(possible):
+        load_fingerprints([item["candidate"] for item in possible])
+        for item in possible:
+            item["verification_status"] = verify_catalog_identity(item["candidate"])["classification"]
+
+    upgrades = _upgrade_items(items, _copy_groups(items), verify)
+    return {item["path"] for item in upgrades}
+
+
 def build_maintenance_audit(candidates, generation=0):
     """Build a maintenance view from the persisted catalog without walking disks."""
-    items = [_item_from_candidate(candidate) for candidate in candidates if _text(candidate.get("path") or (candidate.get("raw_json") or {}).get("path"))]
-    duplicates = _duplicate_groups(items)
-    grouped_by_path = {
-        item["path"]: group
-        for group in duplicates
-        for item in group["files"]
-    }
-    upgrades = [
-        item for item in items
-        if item["metadata_accepted"] and item["identity_verified"]
-        and item["resolution_rank"] < RESOLUTION_RANK["1080p"]
-        and not any(
-            other["resolution_rank"] >= RESOLUTION_RANK["1080p"]
-            for other in (grouped_by_path.get(item["path"], {}).get("files") or [])
-        )
-    ]
+    items = [_item_from_candidate(candidate, copy) for candidate, copy in _catalog_copies(candidates)]
+    groups = _copy_groups(items)
+    upgrades = _upgrade_items(items, groups)
+    duplicates = _duplicate_groups(groups)
     unmatched = [
         item for item in items
         if not item["metadata_accepted"] and item["metadata_status"] != "pending"

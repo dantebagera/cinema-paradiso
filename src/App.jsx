@@ -848,6 +848,7 @@ function ArchiveApp() {
   const selectedDetails = selectedDetailsKey ? details[selectedDetailsKey] : null;
   const selectedMovieWithDetails = useMemo(() => selectedMovie ? {
     ...selectedMovie,
+    summary: selectedDetails?.summary || selectedDetails?.plot || selectedMovie.summary || selectedMovie.plot || '',
     plot: selectedDetails?.plot || selectedDetails?.summary || selectedMovie.plot || '',
     genres: selectedDetails?.genres?.length ? selectedDetails.genres : selectedMovie.genres,
     release_date: selectedMovie.release_date || selectedDetails?.release_date || '',
@@ -873,7 +874,8 @@ function ArchiveApp() {
       cancelled = true;
     };
   }, [activeSection, details, loading.movies, selectedDetailsKey, selectedMovie, selectedOwnership]);
-  const streamingAvailable = Boolean(streamingConfig.iptv_configured || (streamingConfig.enabled && String(streamingConfig.url_template || '').trim()));
+  const streamingAvailable = Boolean(streamingConfig.iptv_configured || (streamingConfig.enabled &&
+    (String(streamingConfig.url_template || '').trim() || streamingConfig.movie_sources?.some(source => source.mode))));
   const streamingLabel = 'Stream';
 
   useEffect(() => {
@@ -937,7 +939,7 @@ function ArchiveApp() {
 
 
 
-  function openPersonInDiscover(movie, role, person, { fullFilmography = false, award = null } = {}) {
+  const openPersonInDiscover = useCallback((movie, role, person, { fullFilmography = false, award = null } = {}) => {
     if (!person?.id) return;
     if (award && (!['actor','director'].includes(role) || !['oscar','golden_globe'].includes(award))) return;
     const originSection = activeSectionRef.current;
@@ -946,7 +948,7 @@ function ArchiveApp() {
     setDiscoverRelationshipRequest((current) => ({
       requestId: Number(current?.requestId || 0) + 1,
       type: award ? 'person-awards' : 'person',
-      source: originSection === 'iptv' ? 'IPTV' : 'Library',
+      source: originSection === 'iptv' ? 'IPTV' : originSection === 'home' ? 'Home' : 'Library',
       fullFilmography,
       award,
       ...(award ? {origin:{section:originSection,label:movie?.title || 'Movies'}} : {}),
@@ -961,7 +963,7 @@ function ArchiveApp() {
       }
     }));
     selectSection('discover');
-  }
+  }, [selectSection]);
 
   const openOwnedFileDetails = useCallback((owned) => {
     const item = owned?.canonical_card || owned?.library_item || owned;
@@ -970,7 +972,7 @@ function ArchiveApp() {
     selectSection('library');
   }, [selectSection]);
 
-  function openCollectionInDiscover(movie, collection) {
+  const openCollectionInDiscover = useCallback((movie, collection) => {
     if (!collection?.id) return;
     setDiscoverActiveTab('explore');
     setDiscoverRelationshipRequest((current) => ({
@@ -987,13 +989,22 @@ function ArchiveApp() {
       }
     }));
     selectSection('discover');
-  }
+  }, [selectSection]);
 
   const openDiscoverList = useCallback((list) => {
     setDiscoverActiveTab('explore');
     setDiscoverListRequest((current) => ({
       requestId: Number(current?.requestId || 0) + 1,
       list
+    }));
+    selectSection('discover');
+  }, [selectSection]);
+
+  const openUserListInDiscover = useCallback((movie, list) => {
+    setDiscoverActiveTab('explore');
+    setDiscoverMediaRequest({ media: 'movie', requestId: Date.now() });
+    setDiscoverRelationshipRequest(current => ({
+      requestId: Number(current?.requestId || 0) + 1, type: 'list', movie, list
     }));
     selectSection('discover');
   }, [selectSection]);
@@ -1101,7 +1112,13 @@ function ArchiveApp() {
 
   function streamEpisode(series, target) {
     const embedUrl = streamingConfig.enabled && buildTvStreamTemplateUrl(streamingConfig.tv_url_template, target);
-    if (embedUrl) setStreamModal({ title: `${series.title} · ${target.code || ''} ${target.title || ''}`, year: '', embedUrl });
+    if (!embedUrl) return;
+    if (streamingConfig.tv_stream_mode === 'browser') {
+      window.open(embedUrl, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    setStreamModal({ title: `${series.title} · ${target.code || ''} ${target.title || ''}`, year: '', embedUrl,
+      sandboxed: streamingConfig.tv_stream_sandboxed });
   }
 
   const streamMovie = useCallback((movie, highlightedProviderId = '') => {
@@ -1300,6 +1317,9 @@ function ArchiveApp() {
                 selectedDetails={selectedDetails}
                 onSelectSection={selectSection}
                 onOpenDiscoverList={openDiscoverList}
+                onOpenDiscoverPerson={openPersonInDiscover}
+                onOpenDiscoverCollection={openCollectionInDiscover}
+                onOpenUserList={openUserListInDiscover}
                 onOpenCleanup={openCleanupTab}
                 onSelectMovie={setSelectedMovie}
                 onOpenHomeTrailer={openHomeTrailerVideo}
@@ -1329,7 +1349,7 @@ function ArchiveApp() {
         {mountedSections.has('library') && (
           <div className="workspace-panel" hidden={activeSection !== 'library'}>
             <Suspense fallback={<div className="loading-state"><Loader2 className="spin" size={20} /></div>}>
-              <MediaWorkspace enabled={tvEnabled} context="library" streaming={streamingConfig} onStream={streamEpisode} onTrailer={(series, url) => openYouTubeVideo({ title: series.title, year: series.first_air_date?.slice(0, 4) || '', sourceUrl: url, kicker: 'TV Trailer' })} notify={notify} onOpenMaintenance={() => openCleanupTab('tv')}>
+              <MediaWorkspace enabled={tvEnabled} context="library" streaming={streamingConfig} onStream={streamEpisode} onTrailer={(series, url) => openYouTubeVideo({ title: series.title, year: series.first_air_date?.slice(0, 4) || '', sourceUrl: url, kicker: 'TV Trailer' })} notify={notify}>
               <LibraryWorkspace
                 onOpenSettings={() => selectSection('settings')}
                 onPlay={playLocal}

@@ -13,7 +13,7 @@ import { createEmptyQuery, withCriterion, yearRangeDraft } from '../search/advan
 export const emptyTVQuery = (scope) => ({ ...createEmptyQuery(scope), mode: 'simple', media_type: 'tv' });
 const sortChoices = { library: [['added','Newly added'],['title','Title'],['rating','Rating'],['year-desc','Year newest'],['year-asc','Year oldest'],['quality','Quality']], discover: [['auto','Default order'],['popularity.desc','Popularity'],['vote_average.desc','Rating'],['vote_count.desc','Most voted'],['primary_release_date.desc','First-air date'],['title.asc','Title A–Z']] };
 const resolution = [['4k','4K'],['1080p','1080p'],['720p','720p'],['below-720p','Below 720p'],['upgrade','Upgrade candidates']].map(([id,label])=>({id,label}));
-export default function TVSearchControls({ scope, query, status, onStatusChange, onRun, onRefresh, onClear, loading, loadedCount, selectedCount, selection, selectionError, actions, ready = true, onControlsOpen }) {
+export default function TVSearchControls({ scope, query, status, onStatusChange, onRun, onRefresh, onClear, loading, resultsStatus, loadedCount, selectedCount, selection, selectionError, actions, ready = true, onControlsOpen }) {
   const [draft,setDraft] = useState(query), [text,setText] = useState(() => query.groups.find(g=>g.type==='title')?.values[0]?.text || '');
   const [mode,setMode] = useState(query.mode === 'advanced' ? 'advanced' : 'title');
   const [options,setOptions] = useState({}), [error,setError] = useState(''), [retry,setRetry] = useState(0), [years,setYears] = useState(['','']);
@@ -72,7 +72,9 @@ export default function TVSearchControls({ scope, query, status, onStatusChange,
         <Button type="button" className="discover-toolbar-icon-button" onClick={onRefresh} aria-label="Refresh TV results" title="Refresh"><RefreshCcw size={17}/></Button>
       </>}
     </div>);
+  const filterCount = draft.groups.length + (status ? 1 : 0);
+  const summary = [filterCount ? `${filterCount} active filters` : '', resultsStatus].filter(Boolean).join(' · ');
   return <WorkspaceControls actions={actions} search={searchControls} filters={filterControls} selection={selection} loadedCount={loadedCount} selectedCount={selectedCount} onExpandedChange={expanded => { if (expanded) onControlsOpen?.(); }}
-    summary={draft.groups.length || status ? `${draft.groups.length + (status ? 1 : 0)} active filters` : undefined}
+    summary={summary}
     notice={(error || selectionError) && <>{error && <p role="alert">{error} <Button size="compact" type="button"  onClick={()=>setRetry(n=>n+1)}>Retry choices</Button></p>}{selectionError && <p className="tv-membership-error" role="alert">{selectionError}</p>}</>}/>;
 }

@@ -2,6 +2,7 @@ import SearchField from '../search/SearchField.jsx';
 import DialogShell, { DialogHeader } from '../../components/ui/DialogShell.jsx';
 import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import WorkspaceControls from '../../components/WorkspaceControls.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
 import { Select, Input } from '../../components/ui/FormField.jsx';
 import Button from '../../components/ui/Button.jsx';
@@ -172,10 +173,11 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   const automaticBulkJob = aiBulk.job?.bulk?.automatic ? aiBulk.job : null;
   const automaticBulkId = automaticBulkJob?.id;
   const automaticBulkApplied = automaticBulkJob?.bulk.automatic_counts?.applied || 0;
+  const automaticCategoriesApplied = automaticBulkJob?.bulk.classification_counts?.applied || 0;
   const automaticBulkCompleted = automaticBulkJob?.state === 'completed';
   useEffect(() => {
-    if (automaticBulkId && (automaticBulkApplied || automaticBulkCompleted)) refreshMovieData();
-  }, [automaticBulkId, automaticBulkApplied, automaticBulkCompleted, refreshMovieData]);
+    if (automaticBulkId && (automaticBulkApplied || automaticCategoriesApplied || automaticBulkCompleted)) refreshMovieData();
+  }, [automaticBulkId, automaticBulkApplied, automaticCategoriesApplied, automaticBulkCompleted, refreshMovieData]);
   const firstPassStatus = useIPTVMovieStatus(activeProviderId, {
     enabled: !reviewProvider && active && Boolean(status?.configured) && ['movie', 'metadata'].includes(activeTab),
     generation: status?.generation, refresh: `${movieRefresh}:${activeTab}`, onSettled: refreshMovieData, notify,
@@ -197,7 +199,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   const [metadataReviewError, setMetadataReviewError] = useState('');
   const [metadataReviewRetry, setMetadataReviewRetry] = useState(0);
   const [metadataPage, setMetadataPage] = useState(1);
-  const [metadataFilters, setMetadataFilters] = useState({ q: '', category: '', playlist_id: '' });
+  const [metadataFilters, setMetadataFilters] = useState({ q: '', category: '', playlist_id: '', review_reason: '' });
   const [debouncedReviewQuery, setDebouncedReviewQuery] = useState('');
   const reviewKey = JSON.stringify([activeProviderId, reviewRevision, movieStatus?.projection?.source_generation,
     metadataPage, metadataFilters, metadataReviewRetry]);
@@ -249,7 +251,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     gridRef: iptvCardGridRef,
     pageSize: adaptiveCardPageSize
   } = useCardGridMetrics({
-    target: activeTab === 'favorites' ? 60 : 30,
+    target: activeTab === 'favorites' ? 60 : activeTab === 'movie' ? 40 : 30,
     max: 100,
     bias: 'lower'
   });
@@ -639,7 +641,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     setMovieFacets(EMPTY_MOVIE_FACETS);
     setMetadataPane(null);
     setMetadataPage(1);
-    setMetadataFilters({ q: '', category: '', playlist_id: '' });
+    setMetadataFilters({ q: '', category: '', playlist_id: '', review_reason: '' });
     setMetadataReview(EMPTY_METADATA_REVIEW);
     setMetadataReviewKey('');
     setMetadataReviewError('');
@@ -1328,6 +1330,19 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     {overlays}
   </div>;
 
+  const browsePagination = {
+    page: catalog.page || page,
+    totalPages: Math.max(1, Math.ceil((catalog.total || 0) / (catalog.page_size || browsePageSize))),
+    onPageChange: setPage,
+    previousAriaLabel: 'Previous IPTV page',
+    nextAriaLabel: 'Next IPTV page',
+    ...(activeTab === 'movie' && !movieLoading && !catalog.failed ? {
+      total: catalog.total,
+      pageStart: ((catalog.page || page) - 1) * (catalog.page_size || browsePageSize),
+      pageEnd: ((catalog.page || page) - 1) * (catalog.page_size || browsePageSize) + catalog.items.length,
+    } : {}),
+  };
+
   if (loading && !status) return <div className="iptv-loading"><Loader2 className="spin" size={22} /> Loading IPTV...</div>;
 
   return (
@@ -1342,6 +1357,9 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       </SectionTabs>
 
       <div className="iptv-header-status iptv-provider-controls">
+        {status?.configured && activeTab === 'movie' && <SectionTabs variant="inline" className="iptv-movie-view-switch" role="group" aria-label="IPTV Movies view">
+          {IPTV_MOVIE_VIEWS.map(([id, label]) => <SectionTab type="button" key={id} active={movieFilters.view === id} aria-pressed={movieFilters.view === id} onClick={() => updateMovieFilter('view', id)}>{label}</SectionTab>)}
+        </SectionTabs>}
         {providers.length ? (
           <label className="iptv-provider-select">
             <ServerCog size={15} />
@@ -1377,6 +1395,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
               filters={movieFilters}
               facets={movieFacets}
               total={catalog.total}
+              selectedId={selectedId}
               onFilter={updateMovieFilter}
               onReset={() => {
                 setMovieFilters({ ...createIPTVMovieFilters(), view: movieFilters.view,
@@ -1398,6 +1417,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
               total={catalog.total}
             />
           )}
+          {activeTab === 'movie' && <Pagination {...browsePagination} ariaLabel="IPTV pagination above results" />}
           {activeTab === 'favorites' ? (
             <FavoritesView
               providerId={activeProviderId}
@@ -1458,7 +1478,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
           ) : (
             <SeriesView providerId={activeProviderId} catalog={catalog} detail={detail} detailLoading={detailLoading} selectedId={selectedId} selectedSeason={selectedSeason} onSeason={setSelectedSeason} onToggle={openDetail} onPlay={playItem} onFavorite={toggleFavorite} onAddToList={openListPicker} gridRef={activeCardGridRef} />
           )}
-          <Pagination page={catalog.page || page} totalPages={Math.max(1, Math.ceil((catalog.total || 0) / (catalog.page_size || browsePageSize)))} onPageChange={setPage} ariaLabel="IPTV pagination" previousAriaLabel="Previous IPTV page" nextAriaLabel="Next IPTV page" />
+          <Pagination {...browsePagination} ariaLabel="IPTV pagination" />
         </>
       ) : null}
 
@@ -1571,28 +1591,25 @@ function BrowseToolbar({ kind, categories, categoryId, onCategory, query, onQuer
   );
 }
 
-function MovieToolbar({ filters, facets, total, onFilter, onReset }) {
+function MovieToolbar({ filters, facets, total, selectedId, onFilter, onReset }) {
   const cpView = filters.view === 'cp';
   return (
     <div className="iptv-movie-toolbar">
-      <div className="iptv-movie-view-switch" role="group" aria-label="IPTV Movies view">
-        {IPTV_MOVIE_VIEWS.map(([id, label]) => <button type="button" key={id} className={filters.view === id ? 'is-active' : ''} aria-pressed={filters.view === id} onClick={() => onFilter('view', id)}>{label}</button>)}
-      </div>
+      <WorkspaceControls loadedCount={total} countLabel="results" autoCollapseKey={selectedId} search={
       <div className="iptv-movie-toolbar-primary">
         <strong>{cpView ? 'CP View' : 'Provider View'}</strong>
         <label><span>Provider playlist</span><Select value={filters.playlist_id} onChange={(event) => onFilter('playlist_id', event.target.value)} aria-label="Provider playlist"><option value="">All provider playlists</option>{facets.playlists.map((playlist) => <option key={playlist.id} value={playlist.id}>{playlist.name} ({formatCount(playlist.source_count)})</option>)}</Select></label>
         <label><span>My list</span><Select value={filters.list_id} onChange={(event) => onFilter('list_id', event.target.value)} aria-label="My list"><option value="">All movies</option>{facets.lists.map((list) => <option key={list.list_id} value={list.list_id}>{list.name} ({formatCount(list.movie_count)})</option>)}</Select></label>
-        <SearchField className="iptv-search"><Search size={16} /><Input value={filters.q} onChange={(event) => onFilter('q', event.target.value)} placeholder="Search movie..." dir="auto" /></SearchField>
         <label><span>Sort</span><Select value={filters.sort} onChange={(event) => onFilter('sort', event.target.value)}>{IPTV_MOVIE_SORTS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</Select></label>
-        <span>{formatCount(total)} results</span>
-      </div>
-      {cpView ? <div className="iptv-movie-category-row" role="group" aria-label="IPTV Movies category">
-        <button type="button" className={!filters.category ? 'is-active' : ''} onClick={() => onFilter('category', '')}>All categories</button>
+        <SearchField className="iptv-search"><Search size={16} /><Input value={filters.q} onChange={(event) => onFilter('q', event.target.value)} placeholder="Search movie..." dir="auto" /></SearchField>
+      </div>} filters={<>
+      {cpView ? <SectionTabs variant="inline" className="iptv-movie-category-row" role="group" aria-label="IPTV Movies category">
+        <SectionTab type="button" active={!filters.category} aria-pressed={!filters.category} onClick={() => onFilter('category', '')}>All categories</SectionTab>
         {IPTV_MOVIE_CATEGORIES.map(([id, label]) => {
           const facet = facets.categories?.find((row) => row.id === id);
-          return <button type="button" key={id} className={filters.category === id ? 'is-active' : ''} onClick={() => onFilter('category', id)}>{label} <small>{formatCount(facet?.source_count || 0)}</small></button>;
+          return <SectionTab type="button" key={id} active={filters.category === id} aria-pressed={filters.category === id} onClick={() => onFilter('category', id)}>{label} <small>{formatCount(facet?.source_count || 0)}</small></SectionTab>;
         })}
-      </div> : <p className="iptv-provider-view-note">Every provider movie source remains visible here, whether classified, matched, or unresolved.</p>}
+      </SectionTabs> : <p className="iptv-provider-view-note">Every provider movie source remains visible here, whether classified, matched, or unresolved.</p>}
       {cpView ? <div className="iptv-movie-filter-row">
         <label><span>Genre</span><Select value={filters.genre_id} onChange={(event) => onFilter('genre_id', event.target.value)}><option value="">All genres</option>{facets.genres.map((genre) => <option key={genre.id} value={genre.id}>{genre.name}</option>)}</Select></label>
         <label title="Language remains the existing matched-metadata filter; its parked semantics are unchanged."><span>Language (matched metadata)</span><Select value={filters.language} onChange={(event) => onFilter('language', event.target.value)}><option value="">All languages</option>{facets.languages.map((language) => <option key={language.code} value={language.code}>{language.name || language.code}</option>)}</Select></label>
@@ -1603,10 +1620,13 @@ function MovieToolbar({ filters, facets, total, onFilter, onReset }) {
         <label><span>Metadata</span><Select value={filters.metadata_status} onChange={(event) => onFilter('metadata_status', event.target.value)}><option value="">All states</option><option value="matched">Matched</option><option value="unmatched">Unmatched</option><option value="ambiguous">Ambiguous</option><option value="failed">Failed</option><option value="unprocessed">Unprocessed</option></Select></label>
         <label><span>Claimed quality</span><Select value={filters.quality} onChange={(event) => onFilter('quality', event.target.value)}><option value="">Any quality</option>{facets.qualities.map((quality) => <option key={quality} value={quality}>{quality}</option>)}</Select></label>
         <label><span>Watched</span><Select value={filters.watched} onChange={(event) => onFilter('watched', event.target.value)}><option value="">Any state</option><option value="unwatched">Unwatched</option><option value="watched">Watched</option></Select></label>
+        <div className="iptv-movie-filter-actions">
         <label className="iptv-claim-check"><input type="checkbox" checked={filters.dubbed} onChange={(event) => onFilter('dubbed', event.target.checked)} /> Dubbed claim</label>
         <label className="iptv-claim-check"><input type="checkbox" checked={filters.subtitled} onChange={(event) => onFilter('subtitled', event.target.checked)} /> Subtitle claim</label>
         <Button type="button"  onClick={onReset}>Reset filters</Button>
+        </div>
       </div> : <div className="iptv-movie-filter-row iptv-provider-view-actions"><Button type="button"  onClick={onReset}>Reset filters</Button></div>}
+      </>} />
     </div>
   );
 }
@@ -1643,6 +1663,10 @@ function MetadataReviewWorkspace({ providerId, review, loading, error, filters, 
     <section className="iptv-review-workspace" aria-label="Unmatched listings">
       <div className="iptv-review-filters">
         <SearchField className="iptv-search"><Search size={16} /><Input value={filters.q} onChange={(event) => onFilter('q', event.target.value)} placeholder="Search unmatched listings..." dir="auto" /></SearchField>
+        <Select aria-label="Filter listings by reason" value={filters.review_reason} onChange={(event) => onFilter('review_reason', event.target.value)}>
+          <option value="">All reasons</option><option value="unmatched">No verified match</option>
+          <option value="review">Needs review</option><option value="category_unknown">Category unknown</option>
+        </Select>
         <Select aria-label="Filter by category" value={filters.category} onChange={(event) => onFilter('category', event.target.value)}><option value="">All categories</option>{IPTV_MOVIE_CATEGORIES.map(([id, label]) => <option value={id} key={id}>{label}</option>)}</Select>
         <Select aria-label="Review provider playlist" value={filters.playlist_id} onChange={(event) => onFilter('playlist_id', event.target.value)}><option value="">All provider playlists</option>{facets.playlists.map((playlist) => <option value={playlist.id} key={playlist.id}>{playlist.name}</option>)}</Select>
       </div>
@@ -1650,7 +1674,7 @@ function MetadataReviewWorkspace({ providerId, review, loading, error, filters, 
         onClick={onRetryFacets}>Retry playlists</Button></p>}
       {workerStatusError && <p role="alert">Provider worker status could not load. <Button type="button"
         onClick={onRetryWorkerStatus}>Retry worker status</Button></p>}
-      {!loading && <p role="status">Unmatched · {formatCount(review.total)} listings</p>}
+      {!loading && <p role="status">Unmatched · {formatCount(review.total)} {review.total === 1 ? 'listing' : 'listings'}</p>}
       <div className="iptv-selection-toolbar">
         <strong>{allFiltered && loading ? 'Checking filtered selection…' : allFiltered ?
           `${formatCount(review.total)} filtered sources selected` : `${formatCount(selection.size)} selected`}</strong>

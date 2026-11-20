@@ -23,6 +23,7 @@ import gzip
 import xml.etree.ElementTree as _ET
 from pathlib import Path
 from contextlib import contextmanager
+from weakref import WeakKeyDictionary
 
 from services.movie_identity import (
     group_identity_records,
@@ -37,6 +38,7 @@ from services.movie_awards_routes import register_movie_awards_routes
 from services.movie_ratings import MovieRatingsService, movie_identity
 from services.movie_ratings_store import MovieRatingsStore
 from services.movie_ratings_routes import register_movie_ratings_routes
+from services.library_tmdb_ratings import LibraryTmdbRatings
 from services.plex_transport import plex_json
 from services.movie_awards_refresh import MovieAwardsRefresh, BoundedSourceTransport, RuntimeAwardsSources, bundled_seed_loader
 from services.catalog_writer_lease import CatalogWriterLease, CatalogWriterLeaseError
@@ -49,7 +51,11 @@ from services.canonical_catalog import (
 from services.curation_store import UserCurationStore, normalize_curated_movie as _normalize_curated_movie
 from services.curation_routes import register_curation_routes
 from services.frontend_routes import register_frontend_routes
-from services.streaming_templates import DEFAULT_STREAMING_MOVIE_TEMPLATE
+from services.streaming_templates import (
+    DEFAULT_STREAMING_MOVIE_TEMPLATE, PLAYBACK_MODES, analyze_streamer,
+    effective_tv_template, identify_streaming_provider, legacy_streamer,
+    movie_streaming_sources, streaming_provider_options, validate_tv_template,
+)
 from services.iptv_provider_manager import IPTVProviderManager
 from services.iptv_routes import register_iptv_routes
 from services.player_config import PlayerConfig
@@ -76,7 +82,7 @@ from services.authoritative_identity import (
     resolve_authoritative_identity,
 )
 from services.identity_repair import build_identity_repair
-from services.maintenance_audit import build_maintenance_audit
+from services.maintenance_audit import build_maintenance_audit, maintenance_upgrade_paths
 from services.identity_verification import build_identity_verification_audit, verify_catalog_identity
 from services import ai_control
 from services.plex_match import PlexMatchAdapter, PlexMatchError
@@ -246,21 +252,28 @@ def _load_config():
             pass
     return {}
 
-def _save_config(data):
-    temporary = None
-    try:
-        import tempfile
-        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=Path(_CONFIG_FILE).parent, prefix='cp-config-', suffix='.tmp', delete=False) as f:
-            temporary = f.name
-            _json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, _CONFIG_FILE)
-        return True
-    except Exception:
-        return False
-    finally:
-        if temporary and os.path.exists(temporary): os.unlink(temporary)
+_config_write_lock = threading.RLock()
+
+
+def _save_config(data, *, streaming_update=False):
+    with _config_write_lock:
+        if not streaming_update:
+            # Other settings owners can construct their snapshot before acquiring the lock.
+            data = {**data, **_streaming_config_values()}
+        temporary = None
+        try:
+            import tempfile
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=Path(_CONFIG_FILE).parent, prefix='cp-config-', suffix='.tmp', delete=False) as f:
+                temporary = f.name
+                _json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, _CONFIG_FILE)
+            return True
+        except Exception:
+            return False
+        finally:
+            if temporary and os.path.exists(temporary): os.unlink(temporary)
 
 _cfg = _load_config()
 _player_config = PlayerConfig(_cfg.get('player'))
@@ -385,6 +398,7 @@ YTS_SOURCE_IDENTITY_CACHE_TTL_SECONDS = 24 * 60 * 60
 YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS = 10
 YTS_SOURCE_IDENTITY_MAX_BYTES = 2 * 1024 * 1024
 _yts_source_identity_cache = {}
+_yts_rss_source_urls = {}
 _yts_source_identity_cache_lock = threading.RLock()
 _tmdb_key       = _cfg.get('tmdb_key', '')
 _youtube_api_key = str(_cfg.get('youtube_api_key', '') or '').strip()
@@ -418,6 +432,10 @@ _streaming_label = str(_cfg.get('streaming_label', 'Stream') or 'Stream').strip(
 _streaming_url_template = str(
     _cfg.get('streaming_url_template', DEFAULT_STREAMING_MOVIE_TEMPLATE) or ''
 ).strip()
+_saved_streamers = _cfg.get('saved_streamers', {})
+if not isinstance(_saved_streamers, dict):
+    _saved_streamers = {}
+_streaming_tv_streamer_id = str(_cfg.get('streaming_tv_streamer_id') or '')
 _user_data_dir  = str(_TEST_ROOT / 'user-data') if _TEST_MODE else _cfg.get('user_data_dir', os.path.join(_BASE_DIR, 'data'))
 _tmdb_cache_dir = str(_TEST_ROOT / 'tmdb-cache') if _TEST_MODE else _cfg.get('tmdb_cache_dir', os.path.join(_BASE_DIR, 'cache'))
 _qbt_mode = (
@@ -693,13 +711,17 @@ def _is_yts_indexer_name(name):
 
 
 def _is_yts_movie_source_url(value):
-    parsed = urllib.parse.urlparse(str(value or '').strip())
+    source_url = str(value or '').strip()
+    parsed = urllib.parse.urlparse(source_url)
     host = str(parsed.hostname or '').lower().removeprefix('www.')
-    return (
-        parsed.scheme in {'http', 'https'}
-        and host in {'yts.mx', 'yts.gg', 'yts.bz', 'yts.lt'}
-        and str(parsed.path or '').startswith('/movies/')
-    )
+    if parsed.scheme not in {'http', 'https'} or not host:
+        return False
+    if host in {'yts.mx', 'yts.gg', 'yts.bz', 'yts.lt'} and str(parsed.path or '').startswith('/movies/'):
+        return True
+    # The configured feed establishes trust in its exact movie links even
+    # when YTS changes hostname or page path. Other pages need their own evidence.
+    with _yts_source_identity_cache_lock:
+        return _yts_rss_source_urls.get(source_url, 0) > time.monotonic()
 
 
 def _yts_source_imdb_id(value, *, timeout=YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS):
@@ -809,14 +831,22 @@ def _release_year_values(values):
     return years
 
 
+def _tmdb_release_regions(movie):
+    release_dates = movie.get('release_dates')
+    regions = release_dates.get('results') if isinstance(release_dates, dict) else None
+    return [region for region in regions if isinstance(region, dict)] if isinstance(regions, list) else None
+
+
+def _tmdb_region_releases(region):
+    releases = region.get('release_dates')
+    return [release for release in releases if isinstance(release, dict)] if isinstance(releases, list) else []
+
+
 def _tmdb_release_year_values(movie):
     movie = movie or {}
     values = [movie.get('release_date'), movie.get('year')]
-    release_dates = movie.get('release_dates') or {}
-    if isinstance(release_dates, dict):
-        for country in release_dates.get('results', []) or []:
-            for release in (country or {}).get('release_dates', []) or []:
-                values.append((release or {}).get('release_date'))
+    for region in _tmdb_release_regions(movie) or []:
+        values.extend(release.get('release_date') for release in _tmdb_region_releases(region))
     values.extend(movie.get('release_years') or [])
     return _release_year_values(values)
 
@@ -1084,7 +1114,7 @@ def _torrent_resolution_from_title(title):
 
 def _yts_rss_variant_from_item(item):
     title = item.findtext('title') or ''
-    link = item.findtext('link') or ''
+    link = (item.findtext('link') or '').strip()
     description = item.findtext('description') or ''
     enclosure = item.find('enclosure')
     enclosure_url = enclosure.get('url', '') if enclosure is not None else ''
@@ -1157,7 +1187,18 @@ def _fetch_yts_rss_latest(limit=100, timeout=20):
                     'variants': variants,
                 })
             if rows:
-                return rows[:limit]
+                rows = rows[:limit]
+                now = time.monotonic()
+                with _yts_source_identity_cache_lock:
+                    expired_urls = [url for url, expires_at in _yts_rss_source_urls.items()
+                                    if expires_at <= now]
+                    for url in expired_urls:
+                        del _yts_rss_source_urls[url]
+                    _yts_rss_source_urls.update({
+                        variant['info_url']: now + YTS_SOURCE_IDENTITY_CACHE_TTL_SECONDS
+                        for row in rows for variant in row['variants']
+                    })
+                return rows
         except Exception:
             continue
     return []
@@ -2188,6 +2229,7 @@ def _normalize_tmdb_metadata(movie):
         'country': country,
         'country_flag': movie.get('country_flag') or _country_flag(country),
         'release_date': movie.get('release_date', '') or '',
+        **({'release_schedule': movie['release_schedule']} if isinstance(movie.get('release_schedule'), dict) else {}),
         'release_years': _tmdb_release_year_values(movie),
         'release_years_checked_at': float(movie.get('release_years_checked_at', 0) or 0),
         'runtime': movie.get('runtime'),
@@ -2571,7 +2613,8 @@ _library_cache   = {}   # keys: items, plex_enabled, plex_cached, time
 _LIBRARY_TTL     = 300  # seconds — same as Plex TTL
 _LIBRARY_FAST_CACHE_TTL = 2  # seconds: avoid repeat directory walks during one UI workflow
 _stats_cache = {}
-_maintenance_audit_cache = {'generation': None, 'audit': None}
+_maintenance_audit_cache = WeakKeyDictionary()
+_maintenance_cache_lock = threading.Lock()
 _identity_verification_audit_cache = {'revision': None, 'audit': None}
 _STATS_CACHE_TTL = 10
 _FILE_STABILITY_SECONDS = 15
@@ -2619,6 +2662,17 @@ _qbittorrent_manager_key = None
 _power_action_coordinator_instance = None
 _power_action_coordinator_key = None
 
+def _streaming_config_values():
+    return {
+        'streaming_tv_url_template': _streaming_tv_url_template,
+        'streaming_enabled': _streaming_enabled,
+        'streaming_label': _streaming_label,
+        'streaming_url_template': _streaming_url_template,
+        'saved_streamers': _saved_streamers,
+        'streaming_tv_streamer_id': _streaming_tv_streamer_id,
+    }
+
+
 def _all_config():
     config = {
         'movies_dir': _movies_dir,
@@ -2639,10 +2693,7 @@ def _all_config():
         'ai_control_ollama_curated_lists': _ai_control_config['ollama_curated_lists'],
         'tv_enabled': _tv_enabled,
         'tv_roots': _tv_roots,
-        'streaming_tv_url_template': _streaming_tv_url_template,
-        'streaming_enabled': _streaming_enabled,
-        'streaming_label': _streaming_label,
-        'streaming_url_template': _streaming_url_template,
+        **_streaming_config_values(),
         'user_data_dir': _user_data_dir,
         'tmdb_cache_dir': _tmdb_cache_dir,
         'qbt_mode': _qbt_mode,
@@ -4220,8 +4271,9 @@ def _fetch_plex_library():
     except Exception:
         pass
 
-    def plex_get(path):
-        return plex_json(_plex_url, _plex_token, path, timeout=15, max_bytes=None, open_url=urllib.request.urlopen)
+    def plex_get(path, **options):
+        return plex_json(_plex_url, _plex_token, path, timeout=15, max_bytes=None,
+                         open_url=urllib.request.urlopen, **options)
 
     data = plex_get('/library/sections')
     sections = data.get('MediaContainer', {}).get('Directory', [])
@@ -4233,7 +4285,7 @@ def _fetch_plex_library():
     unmatched_by_fname = {}
     rating_facts = []
     for section_key in movie_sections:
-        data = plex_get(f'/library/sections/{section_key}/all')
+        data = plex_get(f'/library/sections/{section_key}/all', params={'includeGuids': 1})
         for item in data.get('MediaContainer', {}).get('Metadata', []):
             rating_facts.append({'_rt_observed_at': time.time(), **{key: item[key] for key in (
                 'type', 'guid', 'Guid', 'Rating', 'rating', 'ratingImage',
@@ -5088,36 +5140,56 @@ def ai_control_execute():
         return jsonify({'error': str(error)}), 500
 
 
+def _streamer_rows():
+    rows = dict(_saved_streamers)
+    existing = legacy_streamer(_streaming_url_template, _streaming_tv_url_template, _streaming_label)
+    if existing:
+        rows[existing['id']] = existing
+    return rows
+
+
+def _streaming_config_response():
+    try:
+        _, registry = IPTVProviderManager._read_provider_registry(_user_data_dir)
+        iptv_configured = bool(registry['providers'])
+        iptv_providers = [{'provider_id': item['provider_id'], 'name': item['name']} for item in registry['providers']]
+    except (OSError, RuntimeError, ValueError):
+        iptv_configured = True
+        iptv_providers = []
+    rows = _streamer_rows()
+    tv = rows.get(_streaming_tv_streamer_id, {}).get('tv')
+    default_tv = effective_tv_template(_streaming_url_template, _streaming_tv_url_template)
+    return {
+        'iptv_configured': iptv_configured,
+        'iptv_providers': iptv_providers,
+        'enabled': _streaming_enabled,
+        'label': _streaming_label,
+        'url_template': _streaming_url_template,
+        'provider': identify_streaming_provider(_streaming_url_template, _streaming_tv_url_template),
+        'providers': streaming_provider_options(),
+        'streamers': list(rows.values()),
+        'tv_streamer_id': _streaming_tv_streamer_id if tv else '',
+        'movie_sources': movie_streaming_sources(_streaming_enabled, _streaming_url_template, _streaming_label, rows),
+        **({
+            'default_tv_url_template': default_tv,
+            'tv_url_template': tv['template'] if tv else default_tv,
+            'tv_stream_mode': tv['mode'] if tv else 'embed',
+            'tv_stream_sandboxed': bool(tv and tv['mode'] == 'embed' and not rows[_streaming_tv_streamer_id].get('legacy')),
+        } if _tv_enabled or _streaming_tv_url_template or tv else {}),
+    }
+
+
 @app.route('/api/streaming/config', methods=['GET', 'POST'])
 def streaming_config():
-    from services.streaming_templates import (
-        validate_tv_template, effective_tv_template, identify_streaming_provider,
-        streaming_provider_options, movie_streaming_sources,
-    )
+    with _config_write_lock:
+        return _streaming_config_request()
+
+
+def _streaming_config_request():
     global _streaming_enabled, _streaming_label, _streaming_url_template, _streaming_tv_url_template
-
-    def current_config():
-        try:
-            _, registry = IPTVProviderManager._read_provider_registry(_user_data_dir)
-            iptv_configured = bool(registry['providers'])
-            iptv_providers = [{'provider_id': item['provider_id'], 'name': item['name']} for item in registry['providers']]
-        except (OSError, RuntimeError, ValueError):
-            iptv_configured = True
-            iptv_providers = []
-        return {
-            'iptv_configured': iptv_configured,
-            'iptv_providers': iptv_providers,
-            'enabled': _streaming_enabled,
-            'label': _streaming_label,
-            'url_template': _streaming_url_template,
-            'provider': identify_streaming_provider(_streaming_url_template, _streaming_tv_url_template),
-            'providers': streaming_provider_options(),
-            'movie_sources': movie_streaming_sources(_streaming_enabled, _streaming_url_template, _streaming_label),
-            **({'tv_url_template': effective_tv_template(_streaming_url_template, _streaming_tv_url_template)} if _tv_enabled or _streaming_tv_url_template else {}),
-        }
-
+    global _saved_streamers, _streaming_tv_streamer_id
     if request.method == 'GET':
-        return jsonify(current_config())
+        return jsonify(_streaming_config_response())
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'Streaming settings must be a JSON object'}), 400
@@ -5127,23 +5199,89 @@ def streaming_config():
         if preset is None and data['provider'] != 'custom':
             return jsonify({'error': 'Unknown streaming provider'}), 400
     label = str(data.get('label', _streaming_label) or '').strip() or 'Stream'
-    url_template = preset['url_template'] if preset else str(data.get('url_template', _streaming_url_template) or '').strip()
+    streamers = _streamer_rows()
+    saved_custom = streamers.get('custom', {}) if data.get('provider') == 'custom' else {}
+    default_movie = saved_custom.get('movie', {}).get('template', '') if saved_custom else _streaming_url_template
+    default_tv = saved_custom.get('tv', {}).get('template', '') if saved_custom else _streaming_tv_url_template
+    url_template = preset['url_template'] if preset else str(data.get('url_template', default_movie) or '').strip()
     if url_template and not re.match(r'^https?://', url_template, flags=re.IGNORECASE):
         return jsonify({'error': 'Streaming URL template must start with http:// or https://'}), 400
     try:
         if url_template and not urllib.parse.urlsplit(url_template).hostname:
             raise ValueError('Streaming URL template must include an http or https host')
-        tv_template = preset['tv_url_template'] if preset else validate_tv_template(data.get('tv_url_template', _streaming_tv_url_template))
+        tv_template = preset['tv_url_template'] if preset else validate_tv_template(data.get('tv_url_template', default_tv))
         # Resolve the effective pair before changing runtime or persisted state.
         effective_tv_template(url_template, tv_template)
+        updated_custom = legacy_streamer(url_template, tv_template, label)
+        if updated_custom:
+            streamers[updated_custom['id']] = updated_custom
+        elif data.get('provider') == 'custom':
+            streamers.pop('custom', None)
+        tv_streamer_id = str(data.get('tv_streamer_id', _streaming_tv_streamer_id) or '')
+        if tv_streamer_id and not streamers.get(tv_streamer_id, {}).get('tv'):
+            if 'tv_streamer_id' in data and tv_streamer_id != _streaming_tv_streamer_id:
+                raise ValueError('Choose a saved streamer with a verified TV episode link')
+            tv_streamer_id = ''
     except ValueError as error:
         return jsonify({'error': str(error)}), 400
+    enabled = _coerce_bool(data.get('enabled'), _streaming_enabled)
+    # While the original custom slot is selected, its existing fields own the entry.
+    # Archive the entry only when those fields switch to a preset.
+    if updated_custom:
+        streamers.pop('custom')
+    config = {**_all_config(), 'streaming_url_template': url_template, 'streaming_tv_url_template': tv_template,
+              'streaming_enabled': enabled, 'streaming_label': label, 'saved_streamers': streamers,
+              'streaming_tv_streamer_id': tv_streamer_id}
+    if not _save_config(config, streaming_update=True):
+        return jsonify({'error': 'Could not save streaming settings'}), 500
     _streaming_tv_url_template = tv_template
-    _streaming_enabled = _coerce_bool(data.get('enabled'), _streaming_enabled)
+    _streaming_enabled = enabled
     _streaming_label = label
     _streaming_url_template = url_template
-    _save_config(_all_config())
-    return jsonify(success=True, **current_config())
+    _saved_streamers = streamers
+    _streaming_tv_streamer_id = tv_streamer_id
+    return jsonify(success=True, **_streaming_config_response())
+
+
+@app.post('/api/streaming/analyze')
+def streaming_analyze():
+    try:
+        return jsonify(analyze_streamer(request.get_json(silent=True)))
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+
+
+@app.post('/api/streaming/streamers')
+def streaming_save_streamer():
+    global _saved_streamers, _streaming_tv_streamer_id
+    data = request.get_json(silent=True)
+    try:
+        candidate = analyze_streamer(data)
+        mode = data.get('playback') or ''
+        if mode and (not isinstance(mode, str) or mode not in PLAYBACK_MODES or not candidate['preview_url']):
+            raise ValueError('Check a second title and confirm playback before enabling the streamer')
+    except ValueError as error:
+        return jsonify({'error': str(error)}), 400
+
+    with _config_write_lock:
+        streamer_id, media = candidate['id'], candidate['media']
+        streamers = dict(_saved_streamers)
+        row = {**streamers.get(streamer_id, {}),
+               **{key: candidate[key] for key in ('id', 'url', 'label')}, 'last_media': media}
+        if mode:
+            row[media] = {'template': candidate['template'], 'mode': mode}
+        else:
+            row.pop(media, None)
+        streamers[streamer_id] = row
+        tv_streamer_id = _streaming_tv_streamer_id
+        if tv_streamer_id == streamer_id and not row.get('tv'):
+            tv_streamer_id = ''
+        config = {**_all_config(), 'saved_streamers': streamers, 'streaming_tv_streamer_id': tv_streamer_id}
+        if not _save_config(config, streaming_update=True):
+            return jsonify({'error': 'Could not save the streamer'}), 500
+        _saved_streamers = streamers
+        _streaming_tv_streamer_id = tv_streamer_id
+        return jsonify(success=True, **_streaming_config_response())
 
 
 @app.route('/api/prowlarr/test')
@@ -5736,21 +5874,44 @@ def library_details():
     })
 
 
-def _maintenance_audit_from_catalog(read_context=None):
-    """Project maintenance queues from authoritative stored file facts.
+def _catalog_maintenance_projection(repository, read_context, field):
+    generation = read_context['generation']
+    with _maintenance_cache_lock:
+        entry = _maintenance_audit_cache.get(repository, {})
+        if entry.get('generation') == generation and field in entry:
+            return entry[field]
 
-    Physical existence is reconciler/File View ownership. An ordinary Movie View
-    request must not restat every catalog path to build its upgrade annotations.
-    """
+    connection = read_context['connection']
+    candidates = repository.store.maintenance_candidates(connection=connection)
+
+    def load_fingerprints(rows):
+        _attach_maintenance_fingerprints(repository, rows, connection)
+
+    result = {'generation': generation}
+    if field == 'audit':
+        load_fingerprints(candidates)
+        audit = build_maintenance_audit(candidates, generation=generation)
+        result['audit'] = audit
+        paths = (item['path'] for item in audit['upgrades']['items'])
+    else:
+        paths = maintenance_upgrade_paths(candidates, load_fingerprints)
+    result['paths'] = frozenset(_norm(path) for path in paths)
+
+    # A slow reader still gets its own snapshot. Only publish into that
+    # repository's cache while the generation it read is current.
+    with _maintenance_cache_lock:
+        if repository.generation('media') == generation:
+            entry = _maintenance_audit_cache.get(repository, {})
+            if entry.get('generation') == generation:
+                result = {**entry, **result}
+            _maintenance_audit_cache[repository] = result
+    return result[field]
+
+
+def _maintenance_audit_from_catalog():
     repository = _catalog_repository()
-    generation = read_context['generation'] if read_context is not None else repository.generation('media')
-    if _maintenance_audit_cache.get('generation') == generation and _maintenance_audit_cache.get('audit') is not None:
-        return _maintenance_audit_cache['audit']
-    candidates = _catalog_maintenance_candidates(repository, read_context=read_context) if read_context is not None else _catalog_maintenance_candidates(repository)
-    audit = build_maintenance_audit(candidates, generation=generation)
-    _maintenance_audit_cache['generation'] = generation
-    _maintenance_audit_cache['audit'] = audit
-    return audit
+    with repository.library_read_context() as context:
+        return _catalog_maintenance_projection(repository, context, 'audit')
 
 
 def _catalog_identity_candidates(repository=None):
@@ -5763,17 +5924,13 @@ def _catalog_identity_candidates(repository=None):
     return candidates
 
 
-def _catalog_maintenance_candidates(repository=None, *, read_context=None):
-    repository = repository or _catalog_repository()
-    connection = read_context['connection'] if read_context is not None else None
-    candidates = repository.store.maintenance_candidates(connection=connection)
+def _attach_maintenance_fingerprints(repository, candidates, connection):
     fingerprints = repository.get_records('app_metadata/identity_audit_fingerprints.json', [_norm(item.get('path') or '') for item in candidates], connection=connection)
     for candidate in candidates:
         path = str(candidate.get('path') or '')
         candidate['audit_fingerprint_json'] = dict(
             fingerprints.get(_norm(path), {}) or {}
         )
-    return candidates
 
 
 def _identity_verification_audit_from_catalog():
@@ -5870,23 +6027,12 @@ def _library_people_item(item):
     }
 
 
-_maintenance_upgrade_key_cache = {'generation': None, 'paths': set()}
-
-
-def _maintenance_upgrade_path_keys(read_context=None):
-    repository = _catalog_repository()
-    generation = read_context['generation'] if read_context is not None else repository.generation('media')
-    if _maintenance_upgrade_key_cache['generation'] == generation:
-        return set(_maintenance_upgrade_key_cache['paths'])
-    paths = {
-        _norm(item.get('path', ''))
-        for item in (
-            (_maintenance_audit_from_catalog(read_context=read_context).get('upgrades') or {}).get('items') or []
-        )
-        if item.get('path')
-    }
-    _maintenance_upgrade_key_cache.update({'generation': generation, 'paths': paths})
-    return set(paths)
+def _maintenance_upgrade_path_keys(*, repository=None, read_context=None):
+    repository = repository or _catalog_repository()
+    if read_context is not None:
+        return _catalog_maintenance_projection(repository, read_context, 'paths')
+    with repository.library_read_context() as context:
+        return _catalog_maintenance_projection(repository, context, 'paths')
 
 
 def _library_query_filters(values=None):
@@ -5937,6 +6083,12 @@ def _library_cards_payload(store, result, *, reconcile_result=None, force_scan=F
         )
         for candidate in result.pop('candidates')
     ]
+    tmdb_ids = []
+    for item in items:
+        metadata = item.get('canonical_metadata') or {}
+        if metadata.get('accepted') and metadata.get('detail_provider') == 'tmdb_snapshot':
+            tmdb_ids.append(metadata.get('tmdb_id'))
+    _library_tmdb_ratings.offer(store.catalog, tmdb_ids)
     reconcile_result = reconcile_result or {}
     return jsonify({
         **result,
@@ -5959,7 +6111,7 @@ def _library_cards_payload(store, result, *, reconcile_result=None, force_scan=F
 def _paged_library_cards(store, *, reconcile_result=None, force_scan=False, force_plex=False):
     filters = _library_query_filters()
     with store.catalog.library_read_context() as context:
-        upgrade_paths = _maintenance_upgrade_path_keys(read_context=context)
+        upgrade_paths = _maintenance_upgrade_path_keys(repository=store.catalog, read_context=context)
         filters['upgrade_path_keys'] = list(upgrade_paths)
         page = request.args.get('page', 1, type=int)
         page_size = request.args.get('page_size', 40, type=int)
@@ -5992,7 +6144,7 @@ def advanced_library_search():
         )
         store = _metadata_store()
         with store.catalog.library_read_context() as context:
-            upgrade_paths = _maintenance_upgrade_path_keys(read_context=context)
+            upgrade_paths = _maintenance_upgrade_path_keys(repository=store.catalog, read_context=context)
             result = store.catalog.library_page(
                 query=normalized,
                 page=page,
@@ -6250,7 +6402,7 @@ def library_selection():
     try:
         normalized = normalize_advanced_search_query(body.get('query'), 'library') if 'query' in body else None
         with repository.library_read_context() as context:
-            upgrade_paths = _maintenance_upgrade_path_keys(read_context=context)
+            upgrade_paths = _maintenance_upgrade_path_keys(repository=repository, read_context=context)
             if normalized is not None:
                 paths = repository.library_selection_paths(query=normalized, upgrade_path_keys=upgrade_paths, read_context=context)
             else:
@@ -8884,6 +9036,34 @@ def _normalize_tmdb_person(person, include_character=False):
 
 
 
+def _tmdb_release_schedule(data):
+    regions = _tmdb_release_regions(data)
+    if regions is None:
+        return {}
+
+    cinema_dates = set()
+    digital_dates = set()
+    for region in regions:
+        for release in _tmdb_region_releases(region):
+            release_type = release.get('type')
+            if release_type not in (2, 3, 4):
+                continue
+            value = str(release.get('release_date') or '')
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:T.+)?', value):
+                continue
+            try:
+                day = datetime.date.fromisoformat(value[:10]).isoformat()
+            except ValueError:
+                continue
+            (digital_dates if release_type == 4 else cinema_dates).add(day)
+
+    return {'release_schedule': {
+        'primary_release_date': str(data.get('release_date') or ''),
+        'cinema_dates': sorted(cinema_dates),
+        'first_digital_date': min(digital_dates, default=''),
+    }}
+
+
 def _normalize_tmdb_details_payload(data):
     directors = []
     for person in data.get('credits', {}).get('crew', []) or []:
@@ -8949,8 +9129,8 @@ def _normalize_tmdb_details_payload(data):
     certification = str(data.get('certification', '') or '').strip()
     if not certification:
         us_release_dates = next((
-            region.get('release_dates', []) or []
-            for region in data.get('release_dates', {}).get('results', []) or []
+            _tmdb_region_releases(region)
+            for region in _tmdb_release_regions(data) or []
             if region.get('iso_3166_1') == 'US'
         ), [])
         certification_candidates = [
@@ -8989,6 +9169,7 @@ def _normalize_tmdb_details_payload(data):
         'runtime': data.get('runtime'),
         'tagline': data.get('tagline', ''),
         'release_date': data.get('release_date', '') or '',
+        **_tmdb_release_schedule(data),
         'release_years': _tmdb_release_year_values(data),
         'release_years_checked_at': time.time() if 'release_dates' in data else 0,
         'credits_projection_version': 2,
@@ -12099,6 +12280,29 @@ def tmdb_related():
         return jsonify({'error': 'TMDB relationships are temporarily unavailable. Please retry.'}), 502
 
 
+def _tmdb_release_schedule_refresh_due(details, fetched_at):
+    if time.time() - float(fetched_at or 0) < 86400:
+        return False
+    release_date = str(details.get('release_date') or '')
+    schedule = details.get('release_schedule') or {}
+    cinema_dates = schedule.get('cinema_dates') or []
+    if cinema_dates:
+        release_date = min(release_date, cinema_dates[0])
+    try:
+        original_release = datetime.date.fromisoformat(release_date)
+    except ValueError:
+        return False
+    today = datetime.date.today()
+    recent_window_end = original_release + datetime.timedelta(days=90)
+    if today <= recent_window_end:
+        return True
+    try:
+        digital_date = datetime.date.fromisoformat(schedule.get('first_digital_date') or '')
+    except ValueError:
+        return False
+    return today - datetime.timedelta(days=31) <= digital_date <= recent_window_end
+
+
 @app.route('/api/tmdb/details')
 def tmdb_details():
     global _tmdb_library_cache
@@ -12110,6 +12314,7 @@ def tmdb_details():
     if language not in {'en-US', 'ar-SA'}:
         return jsonify({'error': 'Unsupported TMDB display language'}), 400
     transient = language != 'en-US'
+    cached_result = None
     try:
         cached = None if transient else _tmdb_library_cache.get(str(tmdb_id))
         cached_data = dict(cached.get('data', {})) if cached else {}
@@ -12120,10 +12325,9 @@ def tmdb_details():
             and _tmdb_metadata_contract_complete(cached_data)
             and cached_data.get('credits_projection_version') == 2
         ):
-            data = cached_data
-            data['cached'] = True
-            data['fetched_at'] = cached.get('fetched_at', 0)
-            return jsonify(data)
+            cached_result = {**cached_data, 'cached': True, 'fetched_at': cached.get('fetched_at', 0)}
+            if not _tmdb_release_schedule_refresh_due(cached_data, cached_result['fetched_at']):
+                return jsonify(cached_result)
 
         safe_id = urllib.parse.quote(str(tmdb_id))
         query = urllib.parse.urlencode({
@@ -12138,6 +12342,8 @@ def tmdb_details():
 
         details = _normalize_tmdb_metadata(raw)
         details.update(_normalize_tmdb_details_payload(raw))
+        if 'release_schedule' not in details and 'release_schedule' in cached_data:
+            details['release_schedule'] = cached_data['release_schedule']
         details['tmdb_id'] = str(tmdb_id)
         fetched_at = time.time()
         if not transient:
@@ -12151,8 +12357,12 @@ def tmdb_details():
             result['transient'] = True
         return jsonify(result)
     except urllib.error.HTTPError as e:
+        if cached_result is not None:
+            return jsonify(cached_result)
         return jsonify({'error': f'TMDB returned HTTP {e.code}'}), 502
     except Exception as e:
+        if cached_result is not None:
+            return jsonify(cached_result)
         return jsonify({'error': str(e)}), 500
 
 
@@ -13490,6 +13700,23 @@ _movie_ratings_instance = None
 _movie_ratings_lock = threading.RLock()
 
 
+def _fetch_library_tmdb_votes(tmdb_id, api_key):
+    query = urllib.parse.urlencode({'api_key': api_key, 'language': 'en-US'})
+    return _tmdb_fetch_provider_page(f'https://api.themoviedb.org/3/movie/{tmdb_id}?{query}')
+
+
+def _publish_library_tmdb_votes(repository, tmdb_ids):
+    generation = repository.generation('media')
+    _catalog_event_broker.publish(generation, reason='tmdb-ratings', changed_count=len(tmdb_ids))
+
+
+_library_tmdb_ratings = LibraryTmdbRatings(
+    config=lambda: ('' if _TEST_MODE else _tmdb_key, Path(_user_data_dir).resolve()),
+    fetch=_fetch_library_tmdb_votes,
+    publish=_publish_library_tmdb_votes,
+)
+
+
 def _ratings_owned_movies(identities):
     # Reuse only an initialized canonical owner. An optional read cannot migrate it.
     with _catalog_repository_lock:
@@ -13745,10 +13972,16 @@ def _get_ai_catalogue():
     from services.ai_catalog import AICatalog
     return AICatalog(_ai_tmdb_provider_get, details=_ai_movie_details, person_seed=_tmdb_person_seed_movies,
         filter_local=_tmdb_filter_local_movies, local_ready=lambda: any(True for _ in _iter_movie_roots()),
-        project=_normalize_tmdb_movie_summary)
+        project=_normalize_tmdb_movie_summary, resolve_title=_ai_resolve_movie_title)
 
 
 def _ai_resolve_recommendation(candidate):
+    result = _ai_resolve_movie_title(candidate)
+    return {key: result[key] for key in ('raw', 'card')} if result['status'] == 'matched' else None
+
+
+def _ai_resolve_movie_title(candidate):
+    """Shared identity adapter for supplied titles and recommendation candidates."""
     from services.ai_catalog import AICatalogError
     queries = [{'title': candidate['title'], 'year': candidate.get('year', ''), 'source': 'ai_recommendation'}]
     try:
@@ -13756,11 +13989,11 @@ def _ai_resolve_recommendation(candidate):
             details=lambda identity: _ai_movie_details(identity, release_history=True)))
         selected = decision.get('candidate') or {}
         if decision.get('outcome') != 'accepted' or not selected.get('tmdb_id'):
-            return None
+            return {'status': 'not_found' if decision.get('outcome') == 'unmatched' else 'ambiguous'}
         raw = selected.get('_resolved_details') or _ai_movie_details(selected['tmdb_id'])
         if not raw or str(raw.get('id')) != str(selected['tmdb_id']):
             raise AICatalogError('metadata_unavailable')
-        return {'raw': raw, 'card': _normalize_tmdb_movie_summary(raw)}
+        return {'status': 'matched', 'raw': raw, 'card': _normalize_tmdb_movie_summary(raw)}
     except AICatalogError:
         raise
     except Exception:
@@ -13852,7 +14085,7 @@ def _ai_tool_availability(definition, context):
         return 'feature_disabled'
     if definition['domain'] == 'iptv' and not (_ai_provider_config.get('chatgpt') or {}).get('allow_iptv_titles'):
         return 'consent_required'
-    if definition['name'] in ('search_movies', 'suggest_movies', 'resolve_people', 'resolve_companies', 'movie_details') and not _tmdb_key:
+    if definition['name'] in ('search_movies', 'lookup_movie_titles', 'suggest_movies', 'resolve_people', 'resolve_companies', 'movie_details') and not _tmdb_key:
         return 'integration_missing'
     return None
 
@@ -14075,7 +14308,7 @@ def _close_ai_jobs():
 
 
 from services.youtube_movies import YouTubeMovieSearch
-from services.youtube_movie_routes import register_youtube_movie_routes
+from services.youtube_movie_routes import register_youtube_movie_routes, register_youtube_review_routes
 
 _youtube_movie_search = YouTubeMovieSearch(_youtube_service, lambda identity: _ai_tmdb_provider_get(
     '/movie/' + identity, {'append_to_response': 'alternative_titles,translations'}))
@@ -14089,6 +14322,7 @@ register_ai_routes(app, _ai_provider_service, auth_factory=_get_chatgpt_auth,
                    transport_factory=_get_chatgpt_transport, jobs_factory=_get_ai_job_service,
                    control_factory=_get_ai_domain_tools, check_permission=_ai_check_permission,
                    iptv_factory=lambda identity: _get_iptv_provider_manager().movie_service(identity))
+register_youtube_review_routes(app, _youtube_service)
 register_youtube_movie_routes(app, lambda: _youtube_movie_search, _ai_provider_service,
                               _get_ai_job_service, _ai_check_permission)
 

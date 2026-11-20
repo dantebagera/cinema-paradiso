@@ -1,6 +1,7 @@
 import {createContext, useContext, useEffect, useMemo, useSyncExternalStore, useCallback, useRef} from 'react';
 import {CardPosterPriority, isPosterInViewport} from '../components/movie-card/cardArtwork.js';
 import {createMovieRatingsClient, ratingsIdentity} from '../api/movieRatings.js';
+import {CATALOG_EVENT_STATUS} from '../api/catalogEvents.js';
 
 const Context=createContext(null);
 const empty=()=>null;
@@ -48,12 +49,19 @@ export function MovieRatingsProvider({children}) {
     const pause=()=>{owner.pause();clearTimeout(resume);resume=setTimeout(wake,160);};
     const invalidate=()=>owner.client.invalidate();
     const revisit=()=>{owner.activate();owner.client.revisit();};
+    const catalogConnection=event=>{
+      const connected=event.detail?.connected;
+      if (typeof connected !== 'boolean') return;
+      owner.client.connectionChanged(connected);
+      if (connected) owner.activate();
+    };
     const ownership=event=>owner.client.refresh((event.detail?.identities||[]).map(ratingsIdentity));
     const unsub=priority?.subscribeDeferredReady(wake);
     owner.activate();
     for(const event of ['scroll','pointerdown','keydown','popstate']) window.addEventListener(event,pause,{capture:true,passive:true});
     for(const event of ['cp-library-changed','cp-catalog-generation-changed','cp-ratings-config-changed']) window.addEventListener(event,invalidate);
     window.addEventListener('focus',revisit);
+    window.addEventListener(CATALOG_EVENT_STATUS,catalogConnection);
     window.addEventListener('cp-ownership-resolved',ownership);
     document.addEventListener('visibilitychange',revisit);
     return ()=>{
@@ -61,6 +69,7 @@ export function MovieRatingsProvider({children}) {
       for(const event of ['scroll','pointerdown','keydown','popstate']) window.removeEventListener(event,pause,true);
       for(const event of ['cp-library-changed','cp-catalog-generation-changed','cp-ratings-config-changed']) window.removeEventListener(event,invalidate);
       window.removeEventListener('focus',revisit);document.removeEventListener('visibilitychange',revisit);
+      window.removeEventListener(CATALOG_EVENT_STATUS,catalogConnection);
       window.removeEventListener('cp-ownership-resolved',ownership);
       // StrictMode replays effects on this same owner; invalidate, don't destroy it.
       owner.client.invalidate();

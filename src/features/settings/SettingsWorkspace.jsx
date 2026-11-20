@@ -1,8 +1,10 @@
 import Badge from '../../components/ui/Badge.jsx';
+import SettingsPanel from '../../components/ui/SettingsPanel.jsx';
 import Button from '../../components/ui/Button.jsx';
 import DialogShell, { DialogActions, DialogHeader } from '../../components/ui/DialogShell.jsx';
 import FormField, { Input, Select } from '../../components/ui/FormField.jsx';
 import AcquisitionProfiles from './AcquisitionProfiles.jsx';
+import StreamerSettings from './StreamerSettings.jsx';
 import TVSettings from './TVSettings.jsx';
 import ChatGPTSettings from '../ai/ChatGPTSettings.jsx';
 import IPTVMetadataSettings from '../iptv/IPTVMetadataSettings.jsx';
@@ -39,6 +41,7 @@ import { fetchJson } from '../../api/client.js'
 import { iptvApi } from '../../api/iptv.js'
 import { setTorrentHandlingConfig } from '../../api/qbittorrent.js'
 import MetadataAuthorityPanel from '../../components/MetadataAuthorityPanel.jsx'
+import { restoreWorkspaceScroll } from '../../components/movie-card/expandedCardViewport.js'
 import { cx, formatCount } from '../../utils/appUtils.js'
 import { buildOllamaModelGroups, CUSTOM_OLLAMA_MODEL_VALUE } from './ollamaModels.js'
 
@@ -75,6 +78,8 @@ const emptySettingsState = {
     label: 'Stream',
     provider: 'custom',
     providers: [],
+    streamers: [],
+    tv_streamer_id: '',
     url_template: 'https://streamimdb.ru/embed/movie/{tmdb_id}'
   },
   iptv: {
@@ -220,7 +225,15 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
   active = true, iptvSettingsRequest = 0 }) {
   const iptvPanel = useRef(null);
   useEffect(() => {
-    if (iptvSettingsRequest) iptvPanel.current?.scrollIntoView({ block: 'start' });
+    if (iptvSettingsRequest && iptvPanel.current) {
+      iptvPanel.current.querySelector('details').open = true;
+      const workspace = iptvPanel.current.closest('.workspace');
+      if (workspace) {
+        const top = workspace.scrollTop + iptvPanel.current.getBoundingClientRect().top - workspace.getBoundingClientRect().top;
+        // A targeted setup request supersedes the section's saved scroll position.
+        return restoreWorkspaceScroll(top, workspace);
+      }
+    }
   }, [iptvSettingsRequest]);
   const [forms, setForms] = useState(emptySettingsState);
   const [loading, setLoading] = useState(true);
@@ -311,14 +324,7 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
           keyHint: youtube.value.key_hint || '',
           trailerRegion: youtube.value.trailer_region || 'EG'
         } : emptySettingsState.youtube,
-        streaming: streaming.status === 'fulfilled' ? {
-          enabled: streaming.value.enabled !== false,
-          label: streaming.value.label || 'Stream',
-          provider: streaming.value.provider || 'custom',
-          providers: streaming.value.providers || [],
-          url_template: streaming.value.url_template || '',
-          tv_url_template: streaming.value.tv_url_template || ''
-        } : emptySettingsState.streaming,
+        streaming: streaming.status === 'fulfilled' ? streamingForm(streaming.value) : emptySettingsState.streaming,
         iptv: loadedIPTVProvider ? {
           provider_id: loadedIPTVProvider.provider_id,
           name: loadedIPTVProvider.name || '',
@@ -603,7 +609,8 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
         label: forms.streaming.label,
         provider: forms.streaming.provider,
         url_template: forms.streaming.url_template,
-        tv_url_template: forms.streaming.tv_url_template || ''
+        tv_url_template: forms.streaming.tv_url_template || '',
+        tv_streamer_id: forms.streaming.tv_streamer_id
       },
       ollama: { url: forms.ollama.url, model: forms.ollama.model, candidate_limit: Number(forms.ollama.candidateLimit || 15) }
     };
@@ -618,14 +625,7 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
       if (service === 'streaming') {
         setForms((state) => ({
           ...state,
-          streaming: {
-            enabled: saved.enabled !== false,
-            label: saved.label || 'Stream',
-            provider: saved.provider || 'custom',
-            providers: saved.providers || [],
-            url_template: saved.url_template || '',
-            tv_url_template: saved.tv_url_template || ''
-          }
+          streaming: streamingForm(saved)
         }));
         onStreamingConfigChanged?.(saved);
       }
@@ -1149,8 +1149,9 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
       />
 
       <div className="settings-grid">
-        <form className="settings-panel settings-panel-wide" onSubmit={saveLibrary}>
-          <SettingsPanelHeader icon={Folder} title="Library Locations" label="Offline roots" text="Every folder is scanned as one merged archive for Library, Cleanup, duplicate detection, and Plex matching." />
+        <SettingsPanel as="form" onSubmit={saveLibrary}
+          icon={Folder} title="Library Locations" label="Offline roots" text="Every folder is scanned as one merged archive for Library, Cleanup, duplicate detection, and Plex matching."
+          feedback={<SettingsInlineStatus status={statuses.library} />}>
           <div className="library-location-list">
             {(forms.library.directories && forms.library.directories.length ? forms.library.directories : ['']).map((directory, index) => (
               <FormField className="library-location-field" key={`library-dir-${index}`}>
@@ -1175,7 +1176,6 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
               <small>File View and Cleanup still show every local file.</small>
             </span>
           </label>
-          <SettingsInlineStatus status={statuses.library} />
           <DialogActions >
             <Button type="button"  onClick={addLibraryDirectory}>
               <CirclePlus size={15} /> Add location
@@ -1184,10 +1184,11 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
               {saving['library-save'] ? <Loader2 size={15} className="spin" /> : <Save size={15} />} Save locations
             </Button>
           </DialogActions>
-        </form>
+        </SettingsPanel>
 
-        <form className="settings-panel settings-panel-wide" onSubmit={saveAppData}>
-          <SettingsPanelHeader icon={Database} title="App Data" label="Local storage" text="User lists and edited collections live in data. TMDB cache can be rebuilt when needed." />
+        <SettingsPanel as="form" onSubmit={saveAppData}
+          icon={Database} title="App Data" label="Local storage" text="User lists and edited collections live in data. TMDB cache can be rebuilt when needed."
+          feedback={<SettingsInlineStatus status={statuses.appData} />}>
           <FormField >
             <span>User data folder</span>
             <Input value={forms.appData.user_data_dir || ''} onChange={(event) => updateField('appData', 'user_data_dir', event.target.value)} />
@@ -1196,13 +1197,12 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
             <span>TMDB cache folder</span>
             <Input value={forms.appData.tmdb_cache_dir || ''} onChange={(event) => updateField('appData', 'tmdb_cache_dir', event.target.value)} />
           </FormField>
-          <SettingsInlineStatus status={statuses.appData} />
           <DialogActions >
             <Button variant="primary" type="submit"  disabled={saving['appData-save']}>
               {saving['appData-save'] ? <Loader2 size={15} className="spin" /> : <Save size={15} />} Save folders
             </Button>
           </DialogActions>
-        </form>
+        </SettingsPanel>
       </div>
 
       <div className="settings-section-heading">
@@ -1212,13 +1212,12 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
         </div>
       </div>
 
-      <form className="settings-panel player-settings-card" onSubmit={savePlayer}>
-        <SettingsPanelHeader
+      <SettingsPanel as="form" className="player-settings-card" onSubmit={savePlayer}
           icon={MonitorPlay}
           title="Cinema Paradiso Player"
           label="Desktop local files"
           text="Choose the operating-system player or CP's pinned Qt/libmpv runtime, then configure resume, tracks, subtitles, audio, and keyboard behavior."
-        />
+          feedback={<SettingsInlineStatus status={statuses.player} />}>
 
         <div className={cx('player-runtime-status', `player-runtime-${playerRuntime.state || 'missing'}`)}>
           <div>
@@ -1506,7 +1505,6 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
           </div>
         </details>
 
-        <SettingsInlineStatus status={statuses.player} />
         <div className="settings-action-grid">
           <Button variant="primary" type="submit"  disabled={saving['player-save']}>
             {saving['player-save'] ? <Loader2 size={15} className="spin" /> : <Save size={15} />} Save player
@@ -1514,7 +1512,7 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
           <Button type="button" disabled={saving['player-verify'] || false} loading={saving['player-verify']} icon={ShieldCheck} label="Verify player" onClick={verifyPlayer} />
           <Button type="button" disabled={saving['player-reset'] || false} loading={saving['player-reset']} icon={RefreshCcw} label="Reset preferences" onClick={resetPlayer} />
         </div>
-      </form>
+      </SettingsPanel>
 
       <div className="settings-section-heading">
         <div>
@@ -1832,12 +1830,14 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
                   onChange={(event) => {
                     const provider = event.target.value;
                     const preset = forms.streaming.providers.find((option) => option.id === provider);
+                    const legacy = forms.streaming.streamers.find(option => option.legacy);
                     setForms((state) => ({
                       ...state,
                       streaming: {
                         ...state.streaming,
                         provider,
-                        ...(preset ? { url_template: preset.url_template, tv_url_template: preset.tv_url_template } : {})
+                        ...(preset ? { url_template: preset.url_template, tv_url_template: preset.tv_url_template }
+                          : legacy ? { url_template: legacy.movie?.template || '', tv_url_template: legacy.tv?.template || '' } : {})
                       }
                     }));
                   }}
@@ -1847,7 +1847,7 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
                   ))}
                   <option value="custom">Custom URL</option>
                 </Select>
-                <small>Applies to movies and TV episodes. StreamIMDB is the default. Save Streaming to apply your choice.</small>
+                <small>Default for movies and TV episodes. Save Streaming to apply your choice.</small>
               </FormField>
               <FormField >
                 <span>URL template</span>
@@ -1859,19 +1859,36 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
               <Input aria-label="TV episode URL template" readOnly={forms.streaming.provider !== 'custom'} value={forms.streaming.tv_url_template || ''} onChange={(event) => updateField('streaming', 'tv_url_template', event.target.value)} placeholder="https://example.com/tv/{tmdb_id}/{season_number}/{episode_number}" />
               <small>Uses the TV TMDB ID and exact season and episode. Opening a link does not mark watched.</small>
             </FormField>
+            <StreamerSettings streamers={forms.streaming.streamers} tvStreamerId={forms.streaming.tv_streamer_id}
+              onTvStreamerChange={id => updateField('streaming', 'tv_streamer_id', id)}
+              disabled={Boolean(saving['streaming-save'] || saving['streamer-save'])}
+              onPending={pending => setActionState('streamer-save', pending)}
+              onSaved={saved => {
+                setForms(state => ({
+                  ...state,
+                  streaming: {
+                    ...state.streaming,
+                    streamers: saved.streamers,
+                    tv_streamer_id: saved.streamers.some(streamer => streamer.tv && streamer.id === state.streaming.tv_streamer_id)
+                      ? state.streaming.tv_streamer_id : ''
+                  }
+                }));
+                onStreamingConfigChanged?.(saved);
+              }} />
             </>
           )}
           actions={(
-            <Button type="button" disabled={saving['streaming-save'] || false} variant="primary" loading={saving['streaming-save']} icon={Save} label="Save Streaming" onClick={() => saveIntegration('streaming')}  />
+            <Button type="button" disabled={Boolean(saving['streaming-save'] || saving['streamer-save'])} variant="primary" loading={saving['streaming-save']} icon={Save} label="Save Streaming" onClick={() => saveIntegration('streaming')}  />
           )}
         />
 
         <TVSettings notify={notify} />
         <AcquisitionProfiles notify={notify} />
 
-        <section ref={iptvPanel} id="settings-iptv" className="settings-panel integration-card integration-gold settings-iptv-providers">
+        <SettingsPanel ref={iptvPanel} id="settings-iptv" className="integration-gold settings-iptv-providers"
+          icon={Radio} title="IPTV Providers" label="Integration" text={`${iptvProviders.length} configured Xtream provider${iptvProviders.length === 1 ? '' : 's'}, each with isolated data.`}
+          feedback={<SettingsInlineStatus status={statuses.iptv} />}>
           <div className="settings-iptv-heading">
-            <SettingsPanelHeader icon={Radio} title="IPTV Providers" label="Integration" text={`${iptvProviders.length} configured Xtream provider${iptvProviders.length === 1 ? '' : 's'}, each with isolated data.`} />
             <Button type="button"  onClick={addIPTVProvider}><CirclePlus size={15} /> Add</Button>
           </div>
           <div className="settings-provider-manager">
@@ -1930,7 +1947,6 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
               <p className="settings-runtime-detail">
                 Integrated playback: {forms.iptv.ffmpegAvailable ? 'FFmpeg ready' : 'FFmpeg not found on this machine'}
               </p>
-              <SettingsInlineStatus status={statuses.iptv} />
               <div className="settings-action-grid">
                 <Button type="button" disabled={saving['iptv-save'] || !forms.iptv.name || !forms.iptv.server_url} variant="primary" loading={saving['iptv-save']} icon={Save} label="Save & Test" onClick={saveIPTV}   />
                 <Button type="button" disabled={saving['iptv-sync'] || !selectedIPTVProviderId || addingIPTVProvider} loading={saving['iptv-sync']} icon={RefreshCcw} label="Sync" onClick={syncIPTV}  />
@@ -1939,7 +1955,7 @@ export default function SettingsWorkspace({ notify, onReviewUnmatched, onReviewI
             </div>
           </div>
           <IPTVMetadataSettings notify={notify} active={active} />
-        </section>
+        </SettingsPanel>
 
         <ChatGPTSettings Card={IntegrationCard} notify={notify} />
 
@@ -2135,19 +2151,6 @@ function playerShortcutLabel(action) {
     .join(' ');
 }
 
-function SettingsPanelHeader({ icon: Icon, title, label, text }) {
-  return (
-    <header className="settings-panel-header">
-      <span className="settings-panel-icon"><Icon size={18} /></span>
-      <div>
-        <span>{label}</span>
-        <h3>{title}</h3>
-        <p>{text}</p>
-      </div>
-    </header>
-  );
-}
-
 function SettingsInlineStatus({ status }) {
   if (!status) return null;
   const Icon = status.tone === 'error' ? AlertTriangle : CheckCircle2;
@@ -2162,17 +2165,30 @@ function SettingsInlineStatus({ status }) {
 
 function IntegrationCard({ id, icon, title, accent, status, fields, actions }) {
   return (
-    <section id={id} className={cx('settings-panel', 'integration-card', `integration-${accent}`)}>
-      <SettingsPanelHeader icon={icon} title={title} label="Integration" text={integrationText(title)} />
+    <SettingsPanel id={id} className={`integration-${accent}`}
+      icon={icon} title={title} label="Integration" text={integrationText(title)}
+      feedback={<SettingsInlineStatus status={status} />}>
       <div className="settings-field-stack">
         {fields}
       </div>
-      <SettingsInlineStatus status={status} />
       <div className="settings-action-grid">
         {actions}
       </div>
-    </section>
+    </SettingsPanel>
   );
+}
+
+function streamingForm(config) {
+  return {
+    enabled: config.enabled !== false,
+    label: config.label || 'Stream',
+    provider: config.provider || 'custom',
+    providers: config.providers || [],
+    streamers: config.streamers || [],
+    tv_streamer_id: config.tv_streamer_id || '',
+    url_template: config.url_template || '',
+    tv_url_template: config.default_tv_url_template ?? config.tv_url_template ?? ''
+  };
 }
 
 function integrationText(title) {
@@ -2182,7 +2198,7 @@ function integrationText(title) {
     qBittorrent: 'Portable downloads powered by the original qBittorrent WebUI.',
     TMDB: 'Posters, plots, cast, discovery lists, and trailers.',
     'YouTube Data API': 'Long multi-channel trailer feeds and on-demand fallback search for missing movie trailers.',
-    'Streaming Link': 'Choose the embedded streaming provider for movies and TV episodes.',
+    'Streaming Link': 'Add streamers and choose where to open movies and TV episodes.',
     'IPTV Provider': 'Separate Xtream catalog and integrated local playback.',
     Ollama: 'AI recommendations and interpretation through your selected Ollama model.',
     'AI Provider & ChatGPT': 'Choose the provider for AI features and connect your ChatGPT plan.'

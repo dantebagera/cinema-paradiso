@@ -169,7 +169,8 @@
   color: var(--projector-gold);
 }
 
-.cp-dialog {
+.cp-dialog,
+.trailer-dialog {
   max-height: 86vh;
   overflow: auto;
   border: 1px solid var(--border-strong);
@@ -335,6 +336,10 @@
 
 .cp-dialog-wide { width: min(1100px, 96vw); }
 
+.cp-dialog-stream,
+.trailer-dialog { width: min(980px, 96vw); max-height: 92vh; padding: 18px; }
+.trailer-dialog-home { width: min(880px, 96vw); }
+
 .cp-dialog-source { width: min(760px, 96vw); }
 
 .cp-dialog-poster { width: min(520px, 96vw); }
@@ -344,6 +349,9 @@
 .cp-dialog-match-review { width: min(980px, 94vw); max-height: 90vh; }
 
 .cp-section-tabs { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); grid-template-columns: none; }
+
+.cp-section-tabs-inline { display: flex; flex-wrap: wrap; gap: 8px; overflow: visible; border: 0; border-radius: 0; background: none; }
+.cp-section-tabs-inline .cp-section-tab { min-height: 36px; padding: 0 12px; border: 0; border-radius: var(--radius-ui); }
 
 .cp-empty-compact { min-height: 0; }
 
@@ -386,4 +394,111 @@
     border-radius: var(--radius-lg) var(--radius-lg) 0 0;
     padding: 16px;
   }
+}
+
+/* Settings shell and header extracted from the existing Settings owner. */
+.settings-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: linear-gradient(180deg, #121316f5, #0d0e10f8);
+  box-shadow: inset 0 1px 0 #ffffff08, 0 20px 55px #00000026;
+  padding: var(--panel-padding);
+}
+.settings-panel-header {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: start;
+  min-width: 0;
+}
+.settings-panel-icon {
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border: 1px solid #d4af3740;
+  border-radius: var(--radius-lg);
+  background: #d4af3712;
+  color: var(--projector-gold);
+}
+.settings-panel-label {
+  display: block;
+  color: var(--text-faint);
+  font-size: 0.7rem;
+  font-weight: 900;
+  text-transform: uppercase;
+}
+.settings-panel-header h3 {
+  margin: 2px 0 0;
+  color: var(--text-strong);
+  font-size: 1rem;
+  line-height: 1.25;
+}
+.settings-panel-description {
+  display: block;
+  max-width: 80ch;
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  line-height: 1.55;
+}
+.integration-cyan .settings-panel-icon {
+  border-color: #06b6d455;
+  background: #06b6d414;
+  color: var(--plex-cyan);
+}
+.integration-gold .settings-panel-icon {
+  border-color: #d4af3755;
+  background: #d4af3714;
+  color: var(--projector-gold);
+}
+.integration-green .settings-panel-icon {
+  border-color: #22c55e55;
+  background: #22c55e14;
+  color: var(--success-green);
+}
+.integration-violet .settings-panel-icon {
+  border-color: #8b5cf655;
+  background: #8b5cf614;
+  color: var(--ai-violet);
+}
+.integration-red .settings-panel-icon {
+  border-color: #ef444455;
+  background: #ef444414;
+  color: #ff4b4b;
+}
+
+.settings-panel { min-width: 0; }
+.settings-panel-summary {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  cursor: pointer;
+  list-style: none;
+}
+.settings-panel-summary::-webkit-details-marker { display: none; }
+.settings-panel-summary .settings-panel-header { flex: 1; }
+.settings-panel-summary:focus-visible {
+  outline: 2px solid var(--projector-gold);
+  outline-offset: 6px;
+  border-radius: var(--radius-md);
+}
+.settings-panel-chevron {
+  flex: 0 0 auto;
+  margin-top: 12px;
+  color: var(--text-muted);
+  transform: rotate(-90deg);
+}
+.settings-panel > details[open] > summary > .settings-panel-chevron { transform: rotate(0); }
+.settings-panel-body {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  margin-top: var(--space-3);
+}
+.settings-panel-body > .btn { justify-self: start; }
+.settings-panel-body > p { margin: 0; }
+@media (max-width: 640px) {
+  .settings-panel-header { grid-template-columns: 36px minmax(0, 1fr); }
+  .settings-panel-icon { width: 36px; height: 36px; }
 }

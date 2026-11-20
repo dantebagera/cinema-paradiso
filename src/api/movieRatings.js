@@ -22,6 +22,7 @@ async function fetchBatch(route, items) {
 export function createMovieRatingsClient({eligible, fetchBatch: request = fetchBatch, idle = callback => setTimeout(callback, 0)} = {}) {
   const entries = new Map();
   let timer, timerDue = 0, leaseTimer, busy = false, destroyed = false, epoch = 0, owner = null, leaseUntil = 0;
+  let catalogConnected = true;
   const visible = entry => [...entry.subscribers].some(s => s.visible());
   const notify = entry => { for (const s of entry.subscribers) s.listener(); };
   function schedule(delay = 50) {
@@ -31,10 +32,33 @@ export function createMovieRatingsClient({eligible, fetchBatch: request = fetchB
     clearTimeout(timer);timerDue=due;
     timer = setTimeout(() => { timer = null;timerDue=0; idle(run); }, Math.min(delay,2147483647));
   }
+  function resetDemand(entry) {
+    entry.phase = 'read';
+    entry.due = 0;
+    entry.polls = 0;
+  }
   function hideUnowned() {
-    for (const entry of entries.values()) if (entry.value && !entry.value.owned) {
-      entry.value = null; entry.phase = 'read'; notify(entry);
+    leaseUntil = 0;
+    clearTimeout(leaseTimer);
+    for (const entry of entries.values()) if (entry.value?.display_allowed && !entry.value.owned) {
+      entry.value = null;
+      // The score can still be fresh when permission to show it expires.
+      resetDemand(entry);
+      notify(entry);
     }
+  }
+  function connectionChanged(connected) {
+    if (connected === catalogConnected) return;
+    catalogConnected = connected;
+    epoch++;
+    hideUnowned();
+    if (connected) {
+      for (const entry of entries.values()) {
+        // A server-provided backoff remains authoritative.
+        if (entry.phase === 'retry' && !entry.value) resetDemand(entry);
+      }
+    }
+    schedule();
   }
   function trim() {
     let excess = entries.size - 1000;
@@ -46,7 +70,7 @@ export function createMovieRatingsClient({eligible, fetchBatch: request = fetchB
   function invalidate() {
     epoch++; owner = null; leaseUntil = 0; clearTimeout(leaseTimer);
     for (const entry of entries.values()) {
-      entry.value = null; entry.phase = 'read'; entry.polls = 0; entry.due = 0; notify(entry);
+      entry.value = null; resetDemand(entry); notify(entry);
     }
     schedule();
   }
@@ -121,7 +145,7 @@ export function createMovieRatingsClient({eligible, fetchBatch: request = fetchB
       const sub={visible:isVisible,listener}; entry.subscribers.add(sub); schedule();
       return () => {entry.subscribers.delete(sub);trim();};
     },
-    wake() { schedule(); }, invalidate,
+    wake() { schedule(); }, invalidate, connectionChanged,
     refresh(identities) {
       for(const identity of identities) {
         const entry=entries.get(identity?.key);

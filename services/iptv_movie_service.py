@@ -73,6 +73,13 @@ BULK_RECOVERY_REASONS = {
 }
 
 
+def _eligible_bulk_classification(row):
+    return (not row.get('catalog_stale') and row['outcome'] in {'categorized', 'unmatched', 'review'} and
+            row['category'] not in {'unclassified', row['previous_category']} and
+            row['classification_confidence'] >= .9 and not row['locked'] and not row['match_manual_lock'] and
+            row.get('apply_state') != 'applied' and not row.get('classification_apply_state'))
+
+
 class _CachingTMDBClient:
     """One-cluster cache; never shared across providers or worker claims."""
 
@@ -342,7 +349,7 @@ class IPTVMovieService:
             raise IPTVSelectionError('iptv_projection_in_progress', 'Finish preparing provider movies in IPTV Metadata before resuming.')
         if not apply_id:
             return generation, eligible, set()
-        with store.bulk_match_receipts(receipt_keys, apply_id) as receipts:
+        with store.bulk_apply_receipts(receipt_keys, apply_id) as receipts:
             return generation, eligible, receipts
 
     def retry_projection(self):
@@ -478,7 +485,8 @@ class IPTVMovieService:
                 row.get("playlist_name") or "",
                 playlist_decision=playlist_decision,
             )
-            decisions.append({"source_key": row["source_key"], "source_generation": row["source_generation"], **decision})
+            decisions.append({"source_key": row["source_key"], "source_generation": row["source_generation"],
+                              "expected_classification_revision": row["classification_revision"], **decision})
             totals["processed"] += 1
             bucket = "review" if self._store_category(decision.get("category")) == "unclassified" else "classified"
             totals[bucket] += 1
@@ -1519,7 +1527,7 @@ class IPTVMovieService:
         return result
 
     def bulk_source_proposal(self, source, client, *, interpretation=None, interpreted=False, automatic=False,
-                             focused_search=True):
+                             focused_search=True, auto_classify=False):
         """Prepare one review row, or return None when interpretation is still needed."""
         current = source['category']
         classification_locked = bool(source['classification_manual_lock'])
@@ -1532,8 +1540,13 @@ class IPTVMovieService:
                'match_manual_lock': match_locked, 'recommendation': 'review', 'warnings': []}
 
         def outcome(kind, reason=''):
-            return {**row, 'outcome': kind, 'review_reason': reason,
-                    'warnings': [reason] if reason else []}
+            result = {**row, 'outcome': kind, 'review_reason': reason,
+                      'warnings': [reason] if reason else []}
+            if auto_classify and _eligible_bulk_classification(result):
+                result.update(classification_automatic=True, source_revision=source['source_revision'],
+                              match_revision=source['match_revision'],
+                              classification_revision=source['classification_revision'])
+            return result
 
         if match_locked:
             return outcome('review', 'Manual match lock preserved.')
@@ -1654,14 +1667,11 @@ class IPTVMovieService:
         if not operation_id and not self.store.bulk_selection_current(generation):
             raise ValueError('The provider catalog changed. Start a new review.')
         report = {'applied': [], 'skipped': [], 'failed': [], 'locked': []}
-        if kind == 'classification':
+        if kind == 'classification' and not operation_id:
             decisions = []
             for row in proposals:
                 key = row['source_key']
-                if (row.get('catalog_stale') or row['outcome'] not in {'categorized', 'unmatched', 'review'} or
-                        row['category'] in {'unclassified', row['previous_category']} or
-                        row['classification_confidence'] < .9 or row['locked'] or row['match_manual_lock']
-                        or row.get('apply_state') == 'applied'):
+                if not _eligible_bulk_classification(row):
                     report['skipped'].append(key)
                     continue
                 decisions.append({'source_key': key, 'category': row['category'], 'method': 'chatgpt-bulk',
@@ -1671,10 +1681,49 @@ class IPTVMovieService:
                 expected_generation=generation, preserve_match_locks=True, stable_projection=True)
             return {**report, 'applied': result['applied'], 'locked': result['locked'],
                     'skipped': [*report['skipped'], *result['missing']]}
-        receipts = (self.store.bulk_match_receipts([row['source_key'] for row in proposals], operation_id)
+        receipts = (self.store.bulk_apply_receipts([row['source_key'] for row in proposals], operation_id)
                     if operation_id else nullcontext(set()))
         with receipts as applied:
+            if kind == 'classification':
+                return self._apply_bulk_classifications(proposals, generation, report, applied, operation_id, stop_requested)
             return self._apply_bulk_matches(proposals, generation, report, applied, operation_id, stop_requested)
+
+    def _apply_bulk_classifications(self, proposals, generation, report, applied, operation_id, stop_requested):
+        outcomes = []
+        halted = ''
+        for row in proposals:
+            key = row['source_key']
+            if key in applied:
+                status, reason = 'applied', ''
+            elif halted or (stop_requested and stop_requested()):
+                halted = halted or 'bulk_apply_stopped'
+                continue
+            elif not row.get('classification_automatic') or not _eligible_bulk_classification(row):
+                status, reason = 'skipped', 'The category proposal is no longer eligible.'
+            else:
+                match_state = {'unmatched': 'unmatched', 'review': 'ambiguous'}.get(row['outcome'], 'unprocessed')
+                decision = {'source_key': key, 'category': row['category'], 'method': 'chatgpt-bulk',
+                            'confidence': row['classification_confidence'], 'evidence': row['evidence'],
+                            'expected_category': row['previous_category'], 'expected_source_revision': row['source_revision'],
+                            'expected_classification_revision': row['classification_revision'],
+                            'expected_match_revision': row['match_revision'],
+                            'unresolved_match_state': match_state if row['category'] == 'film' else 'unprocessed'}
+                try:
+                    result = self.store.apply_classification_decisions([decision], preserve_manual_locks=True,
+                        preserve_match_locks=True, stable_projection=True, expected_generation=generation,
+                        bulk_operation_id=operation_id, stop_requested=stop_requested)
+                except IPTVSelectionError as error:
+                    halted = error.code
+                    continue
+                if result['applied']:
+                    status, reason = 'applied', ''
+                elif result['locked']:
+                    status, reason = 'locked', 'A manual lock or newer category was preserved.'
+                else:
+                    status, reason = 'skipped', 'Provider data or the match changed before the category could be saved.'
+            report[status].append(key)
+            outcomes.append((row, status, reason, False))
+        return {**report, 'outcomes': outcomes, 'halted': halted}
 
     def _apply_bulk_matches(self, proposals, generation, report, applied, operation_id, stop_requested):
         client = None

@@ -283,6 +283,7 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
                     "category": request.args.get("category", ""),
                     "playlist_id": request.args.get("playlist_id", ""),
                     "review_scope": request.args.get("review_scope", ""),
+                    "review_reason": request.args.get("review_reason", ""),
                 },
             ))
         except (KeyError, TypeError, ValueError, RuntimeError) as error:

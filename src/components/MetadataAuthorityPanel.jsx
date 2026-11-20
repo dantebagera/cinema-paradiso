@@ -1,4 +1,5 @@
 import Button from './ui/Button.jsx';
+import SettingsPanel from './ui/SettingsPanel.jsx';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -121,12 +122,13 @@ export default function MetadataAuthorityPanel({
 
   if (!authority) {
     return (
-      <section className="settings-panel metadata-authority-panel">
-        <div className="library-status">
+      <SettingsPanel className="metadata-authority-panel" icon={Database} title="Metadata authority" label="Library identity"
+        feedback={error && <p role="alert">{error}</p>}>
+        {!error && <div className="library-status">
           <Loader2 size={16} className="spin" />
           <span>Loading metadata authority...</span>
-        </div>
-      </section>
+        </div>}
+      </SettingsPanel>
     );
   }
 
@@ -134,19 +136,14 @@ export default function MetadataAuthorityPanel({
   const activeLabel = authority.providers?.[authority.active_provider]?.label || authority.active_provider;
 
   return (
-    <section className="settings-panel metadata-authority-panel">
-      <header className="metadata-authority-header">
-        <span className="settings-panel-icon"><Database size={18} /></span>
-        <div>
-          <span className="metadata-authority-kicker">Library identity</span>
-          <h3>Metadata authority</h3>
-          <p>Choose which saved provider snapshot Cinema Paradiso uses for offline titles, posters, descriptions, cast, ratings, and movie identity.</p>
-        </div>
-        <div className="metadata-authority-current">
+    <SettingsPanel className="metadata-authority-panel" icon={Database} title="Metadata authority" label="Library identity"
+      text="Choose which saved provider snapshot Cinema Paradiso uses for offline titles, posters, descriptions, cast, ratings, and movie identity."
+      reveal={migrationActive}
+      feedback={error && <p role="alert" className="settings-inline-status settings-inline-error"><AlertTriangle size={15} /><span>{error}</span></p>}
+      summary={<span className="metadata-authority-current">
           <small>Current authority</small>
           <strong>{activeLabel}</strong>
-        </div>
-      </header>
+        </span>}>
 
       <div className="metadata-provider-options" role="radiogroup" aria-label="Metadata authority target">
         {providers.map(([key, provider]) => {
@@ -258,12 +255,6 @@ export default function MetadataAuthorityPanel({
         </Button>
       </div>
 
-      {error && (
-        <p className="settings-inline-status settings-inline-error">
-          <AlertTriangle size={15} />
-          <span>{error}</span>
-        </p>
-      )}
-    </section>
+    </SettingsPanel>
   );
 }

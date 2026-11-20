@@ -1877,19 +1877,25 @@ class IPTVMovieStore:
                 self._require_enrichment_claim(connection, key, claimed_at)
                 if not connection.execute("SELECT 1 FROM movie_sources WHERE source_key=?", (key,)).fetchone():
                     raise KeyError("IPTV movie source was not found")
-                connection.execute(
-                    """UPDATE source_matches SET state=?,tmdb_id=?,method=?,confidence=?,manual_lock=?,
-                       evidence_json=?,error_code=?,error_message=?,parser_version=?,matcher_version=?,
-                       classifier_version=?,terminal_at=?,stale=0,updated_at=? WHERE source_key=?""",
-                    (
-                        state, int(tmdb_id) if tmdb_id else None, _text(method), float(confidence or 0),
-                        int(bool(manual_lock)), json.dumps(evidence or {}, ensure_ascii=False),
-                        _text(error_code), _text(error_message)[:500], int(parser_version), int(matcher_version), CLASSIFIER_VERSION,
-                        time.time() if state in ACCEPTED_STATES | {"ambiguous", "unmatched", "error-terminal"} else 0,
-                        time.time(), key,
-                    ),
-                )
+                self._write_match_state(connection, key, state, tmdb_id=tmdb_id, method=method,
+                    confidence=confidence, manual_lock=manual_lock, evidence=evidence, error_code=error_code,
+                    error_message=error_message, parser_version=parser_version, matcher_version=matcher_version)
             self._apply_status_transitions(connection, status_before, keys)
+
+    @staticmethod
+    def _write_match_state(connection, key, state, *, tmdb_id=None, method="", confidence=0,
+                           manual_lock=False, evidence=None, error_code="", error_message="",
+                           parser_version=PARSER_VERSION, matcher_version=MATCHER_VERSION):
+        now = time.time()
+        connection.execute(
+            """UPDATE source_matches SET state=?,tmdb_id=?,method=?,confidence=?,manual_lock=?,
+               evidence_json=?,error_code=?,error_message=?,parser_version=?,matcher_version=?,
+               classifier_version=?,terminal_at=?,stale=0,updated_at=? WHERE source_key=?""",
+            (state, int(tmdb_id) if tmdb_id else None, _text(method), float(confidence or 0),
+             int(bool(manual_lock)), json.dumps(evidence or {}, ensure_ascii=False),
+             _text(error_code), _text(error_message)[:500], int(parser_version), int(matcher_version), CLASSIFIER_VERSION,
+             now if state in ACCEPTED_STATES | {"ambiguous", "unmatched", "error-terminal"} else 0, now, key),
+        )
 
     @staticmethod
     def _person_row(row):
@@ -2063,11 +2069,12 @@ class IPTVMovieStore:
             WHERE source_key=? AND domain='bulk-match' AND job_id=? LIMIT 1""", (source, operation_id)).fetchone()
 
     @contextmanager
-    def bulk_match_receipts(self, sources, operation_id):
+    def bulk_apply_receipts(self, sources, operation_id):
         # Keep the WAL connection open during the chunk. Each match still commits separately.
         with self.connection() as connection:
             receipts = connection.execute("""SELECT source_key FROM decision_audit
-                WHERE source_key IN (SELECT value FROM json_each(?)) AND domain='bulk-match' AND job_id=?""",
+                WHERE source_key IN (SELECT value FROM json_each(?))
+                  AND domain IN ('bulk-match','classification') AND job_id=?""",
                 (json.dumps(sources), operation_id)).fetchall()
             yield {row[0] for row in receipts}
 
@@ -2296,68 +2303,69 @@ class IPTVMovieStore:
         return data
 
     @staticmethod
-    def _cards_cte(view="cp"):
-        if _text(view) == "provider":
-            return """
-                WITH cards AS (
-                    SELECT 'source:'||s.source_key movie_key,
-                           CASE WHEN m.state IN ('matched-auto','matched-manual')
-                             AND COALESCE(sc.category,'unclassified') NOT IN ('sports','music') THEN m.tmdb_id END tmdb_id,
-                           s.source_key representative_source_key,1 source_count,0 grouped,
-                           s.position source_position,CAST(NULLIF(s.added,'') AS REAL) recent_added,
-                           s.last_watched,s.watched_completed,
-                           CASE WHEN sc.category IN ('sports','music') THEN 'classified-non-film' ELSE m.state END metadata_status,
-                           m.error_code,m.error_message,COALESCE(sc.category,'unclassified') category,
-                           COALESCE(sc.status,'pending') classification_status,
-                           COALESCE(sc.confidence,0) classification_confidence,
-                           COALESCE(sc.review_reason,'') classification_review_reason
-                    FROM movie_sources s
-                    JOIN source_matches m USING(source_key)
-                    LEFT JOIN source_classifications sc USING(source_key)
-                    WHERE s.available=1
-                )
-            """
-        return f"""
-            WITH accepted AS (
-                SELECT s.*,m.state,m.tmdb_id,m.manual_lock,m.error_code,m.error_message,
-                       COALESCE(sc.category,'unclassified') category,
+    def _cards_cte(view="cp", *, tmdb_ids=(), source_keys=()):
+        provider = _text(view) == "provider"
+        restrictions = []
+        if tmdb_ids:
+            marks = ",".join("?" for _ in tmdb_ids)
+            restrictions.append(f"(m.tmdb_id IN ({marks}) AND {ACCEPTED_FILM_SQL})")
+        if source_keys:
+            marks = ",".join("?" for _ in source_keys)
+            restrictions.append(f"m.source_key IN ({marks})")
+
+        # A full browse reads listings in storage order. For a page or detail,
+        # start with the existing match indexes and look up only its sources.
+        source_from = "movie_sources s NOT INDEXED JOIN source_matches m USING(source_key)"
+        where = "s.available=1"
+        details = ""
+        if restrictions:
+            source_from = "source_matches m CROSS JOIN movie_sources s USING(source_key)"
+            where += " AND (" + " OR ".join(restrictions) + ")"
+            details = """,1 source_count,s.watched_completed,m.error_code,m.error_message,
                        COALESCE(sc.status,'pending') classification_status,
                        COALESCE(sc.confidence,0) classification_confidence,
-                       COALESCE(sc.review_reason,'') classification_review_reason
-                FROM movie_sources s JOIN source_matches m USING(source_key)
-                LEFT JOIN source_classifications sc USING(source_key)
-                WHERE {ACCEPTED_FILM_SQL}
-            ),
-            matched_cards AS (
-                SELECT 'tmdb:'||tmdb_id movie_key,tmdb_id,MIN(source_key) representative_source_key,
-                       COUNT(*) source_count,1 grouped,MIN(position) source_position,
-                       MAX(CAST(NULLIF(added,'') AS REAL)) recent_added,
-                       MAX(last_watched) last_watched,MAX(watched_completed) watched_completed,
-                       CASE WHEN MAX(manual_lock)>0 THEN 'matched-manual' ELSE 'matched-auto' END metadata_status,
-                       '' error_code,'' error_message,'film' category,'classified' classification_status,
-                       MAX(classification_confidence) classification_confidence,'' classification_review_reason
-                FROM accepted GROUP BY tmdb_id
-            ),
-            source_cards AS (
-                SELECT 'source:'||s.source_key movie_key,
+                       COALESCE(sc.review_reason,'') classification_review_reason"""
+
+        grouped = "0" if provider else f"({ACCEPTED_FILM_SQL}) IS TRUE"
+        lock_field = "" if provider else ",m.manual_lock"
+        listings = f"""
+            WITH listings AS (
+                SELECT s.source_key representative_source_key,{grouped} grouped{lock_field},
                        CASE WHEN m.state IN ('matched-auto','matched-manual')
                          AND COALESCE(sc.category,'unclassified') NOT IN ('sports','music') THEN m.tmdb_id END tmdb_id,
-                       s.source_key representative_source_key,1 source_count,0 grouped,
-                       s.position source_position,CAST(NULLIF(s.added,'') AS REAL) recent_added,
-                       s.last_watched,s.watched_completed,
+                       s.position source_position,CAST(NULLIF(s.added,'') AS REAL) recent_added,s.last_watched,
                        CASE WHEN sc.category IN ('sports','music') THEN 'classified-non-film' ELSE m.state END metadata_status,
-                       m.error_code,m.error_message,
-                       COALESCE(sc.category,'unclassified') category,COALESCE(sc.status,'pending') classification_status,
-                       COALESCE(sc.confidence,0) classification_confidence,
-                       COALESCE(sc.review_reason,'') classification_review_reason
-                FROM movie_sources s JOIN source_matches m USING(source_key)
+                       COALESCE(sc.category,'unclassified') category{details}
+                FROM {source_from}
                 LEFT JOIN source_classifications sc USING(source_key)
-                WHERE s.available=1 AND NOT (
-                    COALESCE(sc.category,'unclassified')='film'
-                    AND m.state IN ('matched-auto','matched-manual') AND m.tmdb_id IS NOT NULL
-                )
-            ),
-            cards AS (SELECT * FROM matched_cards UNION ALL SELECT * FROM source_cards)
+                WHERE {where}
+            )
+        """
+        if provider:
+            return listings + """, cards AS (
+                SELECT 'source:'||representative_source_key movie_key,* FROM listings
+            )"""
+
+        # Non-film and unaccepted keys identify exactly one listing. For a
+        # grouped key, identity and category agree across every member.
+        group_details = "" if not restrictions else """,
+                       COUNT(*) source_count,MAX(watched_completed) watched_completed,
+                       CASE WHEN grouped THEN '' ELSE error_code END error_code,
+                       CASE WHEN grouped THEN '' ELSE error_message END error_message,
+                       CASE WHEN grouped THEN 'classified' ELSE classification_status END classification_status,
+                       MAX(classification_confidence) classification_confidence,
+                       CASE WHEN grouped THEN '' ELSE classification_review_reason END classification_review_reason"""
+        return listings + f""", cards AS (
+                SELECT CASE WHEN grouped THEN 'tmdb:'||tmdb_id ELSE 'source:'||representative_source_key END movie_key,
+                       tmdb_id,MIN(listings.representative_source_key) representative_source_key,grouped,
+                       MIN(listings.source_position) source_position,MAX(listings.recent_added) recent_added,
+                       MAX(listings.last_watched) last_watched,
+                       CASE WHEN grouped THEN
+                         CASE WHEN MAX(manual_lock)>0 THEN 'matched-manual' ELSE 'matched-auto' END
+                         ELSE listings.metadata_status END metadata_status,
+                       category{group_details}
+                FROM listings GROUP BY movie_key
+            )
         """
 
     @staticmethod
@@ -2512,25 +2520,45 @@ class IPTVMovieStore:
             clauses.append("c.last_watched<=0")
         where = " AND ".join(clauses) if clauses else "1=1"
         sort = _text(filters.get("sort")) or "recent"
-        order = {
-            "title": "LOWER(COALESCE(t.title,rep.provider_title)),c.movie_key",
-            "rating": "COALESCE(t.rating,rep.provider_rating) DESC,LOWER(COALESCE(t.title,rep.provider_title)),c.movie_key",
-            "year-newest": "COALESCE(t.year,rep.provider_year) DESC,LOWER(COALESCE(t.title,rep.provider_title)),c.movie_key",
-            "year-oldest": "CASE WHEN COALESCE(t.year,rep.provider_year)=0 THEN 1 ELSE 0 END,COALESCE(t.year,rep.provider_year),LOWER(COALESCE(t.title,rep.provider_title)),c.movie_key",
-            "recent": "c.recent_added DESC,c.source_position,c.movie_key",
-        }.get(sort, "c.recent_added DESC,c.source_position,c.movie_key")
-        page_cte = f""",
-            page_cards AS MATERIALIZED (
-                SELECT c.*,COUNT(*) OVER() result_total
-                FROM cards c
-                JOIN movie_sources rep ON rep.source_key=c.representative_source_key
-                LEFT JOIN tmdb_movies t ON t.tmdb_id=c.tmdb_id
+        title = "LOWER(COALESCE(t.title,rep.provider_title))"
+        year = "COALESCE(t.year,rep.provider_year)"
+        # Expose just the keys required by the active ordering to the materialized relation.
+        sort_fields, order = {
+            "title": (f"{title} title", "title,movie_key"),
+            "rating": (f"COALESCE(t.rating,rep.provider_rating) rating,{title} title", "rating DESC,title,movie_key"),
+            "year-newest": (f"{year} year,{title} title", "year DESC,title,movie_key"),
+            "year-oldest": (f"({year}=0) unknown_year,{year} year,{title} title", "unknown_year,year,title,movie_key"),
+        }.get(sort, ("c.recent_added,c.source_position", "recent_added DESC,source_position,movie_key"))
+        # A join referenced only by another unused LEFT JOIN can still force
+        # SQLite to look up match/classification rows for every provider title.
+        filter_joins = ""
+        if clauses or sort in {"title", "rating", "year-newest", "year-oldest"}:
+            filter_joins = """LEFT JOIN movie_sources rep ON rep.source_key=c.representative_source_key
+                              LEFT JOIN tmdb_movies t ON t.tmdb_id=c.tmdb_id"""
+        page_sql = f"""
+            , matched AS MATERIALIZED (
+                SELECT c.movie_key,{sort_fields}
+                FROM cards c {filter_joins}
                 WHERE {where}
-                ORDER BY {order}
-                LIMIT ? OFFSET ?
             )
+            SELECT p.movie_key,counts.total
+            FROM (SELECT COUNT(*) total FROM matched) counts
+            LEFT JOIN (SELECT * FROM matched ORDER BY {order} LIMIT ? OFFSET ?) p ON 1
+            ORDER BY {order}
         """
-        select = """SELECT c.*,
+        with self.connection() as connection:
+            connection.execute("BEGIN")
+            page_rows = connection.execute(
+                cards_cte + page_sql, [*cte_params, *params, page_size, (page - 1) * page_size],
+            ).fetchall()
+            total = page_rows[0]["total"]
+            keys = [row["movie_key"] for row in page_rows if row["movie_key"] is not None]
+            cards = self._selected_cards(connection, view, keys, favorite_list_id)
+            items = [cards[key] for key in keys]
+            generation = _integer(self._meta(connection, "movie_generation", 0))
+        return {"items": items, "page": page, "page_size": page_size, "total": int(total), "generation": generation, "view": view, "query": query}
+
+    _CARD_SELECT = """SELECT c.*,
                     rep.source_id,rep.provider_title,rep.provider_year,rep.provider_rating,
                     rep.detail_title,rep.detail_year,
                     rep.provider_poster_url,rep.provider_backdrop_url,rep.provider_plot,rep.provider_cast,
@@ -2542,33 +2570,21 @@ class IPTVMovieStore:
                     ar.poster_url ar_poster_url,ar.backdrop_url ar_backdrop_url,
                     EXISTS(SELECT 1 FROM movie_list_memberships fav WHERE fav.list_id=? AND
                       (fav.movie_key=c.movie_key OR (c.category NOT IN ('plays','sports','music') AND c.tmdb_id IS NOT NULL AND fav.movie_key='tmdb:'||c.tmdb_id))) favorite
-             FROM page_cards c JOIN movie_sources rep ON rep.source_key=c.representative_source_key
+             FROM cards c JOIN movie_sources rep ON rep.source_key=c.representative_source_key
              LEFT JOIN tmdb_movies t ON t.tmdb_id=c.tmdb_id
              LEFT JOIN tmdb_movie_localizations ar ON ar.tmdb_id=c.tmdb_id AND ar.locale='ar-SA'"""
-        with self.connection() as connection:
-            rows = connection.execute(
-                cards_cte + page_cte + select + f" ORDER BY {order}",
-                [*cte_params, *params, page_size, (page - 1) * page_size, favorite_list_id],
-            ).fetchall()
-            total = _integer(rows[0]["result_total"]) if rows else 0
-            if not rows and page > 1:
-                # A stale out-of-range page still needs an honest total. The
-                # common first-page and valid-page paths never repeat the scan.
-                total = connection.execute(
-                    cards_cte
-                    + f""" SELECT COUNT(*) FROM cards c
-                           JOIN movie_sources rep ON rep.source_key=c.representative_source_key
-                           LEFT JOIN tmdb_movies t ON t.tmdb_id=c.tmdb_id
-                           WHERE {where}""",
-                    [*cte_params, *params],
-                ).fetchone()[0]
-            items = [self._public_card(connection, row) for row in rows]
-            generation = _integer(self._meta(connection, "movie_generation", 0))
-        return {"items": items, "page": page, "page_size": page_size, "total": int(total), "generation": generation, "view": view, "query": query}
+
+    def _selected_cards(self, connection, view, keys, favorite_list_id):
+        if not keys:
+            return {}
+        source_keys = [key.removeprefix("source:") for key in keys if key.startswith("source:")]
+        tmdb_ids = [key.removeprefix("tmdb:") for key in keys if key.startswith("tmdb:")]
+        selected = self._cards_cte(view, source_keys=source_keys, tmdb_ids=tmdb_ids)
+        rows = connection.execute(selected + self._CARD_SELECT, [*tmdb_ids, *source_keys, favorite_list_id])
+        return {row["movie_key"]: self._public_card(connection, row) for row in rows}
 
     def _public_card(self, connection, row):
         data = dict(row)
-        data.pop("result_total", None)
         matched = bool(data.get("tmdb_id"))
         tmdb_id = _integer(data.get("tmdb_id"))
         arabic_default = matched and data.get("original_language") == "ar"
@@ -2623,29 +2639,9 @@ class IPTVMovieStore:
         movie_key = validate_movie_key(movie_key)
         view = "provider" if movie_key.startswith("source:") else "cp"
         with self.connection() as connection:
-            row = connection.execute(
-                self._cards_cte(view) + """
-                SELECT c.*,rep.source_id,rep.provider_title,rep.provider_year,rep.provider_rating,
-                       rep.detail_title,rep.detail_year,
-                       rep.provider_poster_url,rep.provider_backdrop_url,rep.provider_plot,rep.provider_cast,
-                       rep.provider_director,rep.provider_genre,rep.provider_duration,rep.container_extension,
-                       rep.playlist_id,rep.playlist_name,rep.quality_claim,rep.dubbed_claim,rep.subtitled_claim,
-                       t.title,t.original_title,t.plot,t.poster_url,t.backdrop_url,t.rating,t.vote_count,
-                       t.release_date,t.year,t.runtime,t.original_language,t.certification,t.imdb_id,
-                       ar.title ar_title,ar.original_title ar_original_title,ar.plot ar_plot,
-                       ar.poster_url ar_poster_url,ar.backdrop_url ar_backdrop_url,
-                       EXISTS(SELECT 1 FROM movie_list_memberships fav WHERE fav.list_id=? AND
-                         (fav.movie_key=c.movie_key OR (c.category NOT IN ('plays','sports','music') AND c.tmdb_id IS NOT NULL AND fav.movie_key='tmdb:'||c.tmdb_id))) favorite
-                FROM cards c JOIN movie_sources rep ON rep.source_key=c.representative_source_key
-                LEFT JOIN tmdb_movies t ON t.tmdb_id=c.tmdb_id
-                LEFT JOIN tmdb_movie_localizations ar ON ar.tmdb_id=c.tmdb_id AND ar.locale='ar-SA'
-                WHERE c.movie_key=?
-                """,
-                (favorite_list_id, movie_key),
-            ).fetchone()
-            if row is None:
+            item = self._selected_cards(connection, view, [movie_key], favorite_list_id).get(movie_key)
+            if item is None:
                 raise KeyError("IPTV movie was not found")
-            item = self._public_card(connection, row)
             item["list_ids"] = [row[0] for row in connection.execute("SELECT list_id FROM movie_list_memberships WHERE movie_key=? ORDER BY list_id", (movie_key,))]
             if item.get("tmdb_id"):
                 tmdb_id = int(item["tmdb_id"])
@@ -3499,6 +3495,9 @@ class IPTVMovieStore:
     @staticmethod
     def _review_scope(view, filters):
         filters = filters or {}
+        reason = _text(filters.get("review_reason"))
+        if reason and (filters.get("review_scope") != "leftovers" or _text(view) != "unmatched"):
+            raise IPTVSelectionError('invalid_iptv_review_reason', 'Review reasons require the combined Unmatched queue.')
         clauses = {
             "classification-review": "COALESCE(sc.category,'unclassified')='unclassified' AND COALESCE(sc.status,'pending') IN ('pending','review')",
             "needs-review": "m.state='ambiguous' OR m.stale=1",
@@ -3509,12 +3508,18 @@ class IPTVMovieStore:
         where = clauses.get(_text(view), clauses["needs-review"])
         if filters.get("review_scope") == "leftovers":
             unknown_category = "sc.category='unclassified' AND sc.status='review' AND m.state='unprocessed'"
+            reasons = {"unmatched": "m.state='unmatched'", "review": "m.state='ambiguous'",
+                       "category_unknown": unknown_category}
             where = {
                 "classification-review": unknown_category,
-                "needs-review": "m.state='ambiguous'",
-                "unmatched": f"m.state IN ('unmatched','ambiguous') OR ({unknown_category})",
+                "needs-review": reasons["review"],
+                "unmatched": " OR ".join(f"({clause})" for clause in reasons.values()),
             }.get(_text(view), "0")
             where = f"({where}) AND m.manual_lock=0"
+            if reason:
+                if reason not in reasons:
+                    raise IPTVSelectionError('invalid_iptv_review_reason', 'Unsupported IPTV review reason.')
+                where = f"({where}) AND ({reasons[reason]})"
         parameters = []
         query = normalize_search_text(filters.get("q"))
         if query:
@@ -3587,7 +3592,8 @@ class IPTVMovieStore:
             rows = connection.execute(
                 f"""SELECT s.*,sc.category,sc.status classification_status,sc.confidence classification_confidence,
                            sc.method classification_method,sc.evidence_json classification_evidence_json,
-                           sc.classifier_version,sc.manual_lock classification_manual_lock,sc.review_reason
+                            sc.classifier_version,sc.updated_at classification_revision,
+                            sc.manual_lock classification_manual_lock,sc.review_reason
                     FROM movie_sources s JOIN source_classifications sc USING(source_key)
                     WHERE s.available=1 {clause}
                     ORDER BY s.position,s.source_key LIMIT ? OFFSET ?""",
@@ -3690,7 +3696,8 @@ class IPTVMovieStore:
         return result
 
     def apply_classification_decisions(self, decisions, *, manual=False, preserve_manual_locks=False,
-                                       expected_generation=None, preserve_match_locks=False, stable_projection=False):
+                                       expected_generation=None, preserve_match_locks=False, stable_projection=False,
+                                       bulk_operation_id=None, stop_requested=None):
         rows = [row for row in list(decisions or []) if isinstance(row, dict) and _text(row.get("source_key"))]
         if len(rows) > 5000:
             raise ValueError('The classification selection exceeds the safe limit')
@@ -3700,13 +3707,21 @@ class IPTVMovieStore:
         now = time.time()
         decision_keys = [_text(row.get("source_key")) for row in rows]
         with self._lock, self.connection(immediate=True) as connection:
+            if stop_requested and stop_requested():
+                raise IPTVSelectionError('bulk_apply_stopped', 'Apply stopped before the next write.')
             if stable_projection and self._bulk_generation(connection) != expected_generation:
-                raise ValueError('The provider catalog changed. Start a new review.')
+                raise IPTVSelectionError('iptv_selection_changed', 'The provider catalog changed. Start a new review.')
             if expected_generation is not None and _integer(self._meta(connection, 'source_catalog_generation', 0)) != expected_generation:
                 raise ValueError('The provider catalog changed. Prepare a new classification review.')
             status_before = self._status_contributions(connection, decision_keys)
             for decision in rows:
                 key = _text(decision.get("source_key"))
+                if bulk_operation_id and connection.execute(
+                    "SELECT 1 FROM decision_audit WHERE source_key=? AND domain='classification' AND job_id=? LIMIT 1",
+                    (key, bulk_operation_id),
+                ).fetchone():
+                    result["applied"].append(key)
+                    continue
                 current_row = connection.execute(
                     "SELECT * FROM source_classifications WHERE source_key=?", (key,)
                 ).fetchone()
@@ -3733,6 +3748,20 @@ class IPTVMovieStore:
                 if "expected_category" in decision and current_row["category"] != decision["expected_category"]:
                     result["locked"].append(key)
                     continue
+                if ("expected_classification_revision" in decision and
+                        current_row["updated_at"] != decision["expected_classification_revision"]):
+                    result["missing"].append(key)
+                    continue
+                if bulk_operation_id:
+                    source = connection.execute("SELECT updated_at FROM movie_sources WHERE source_key=?", (key,)).fetchone()
+                    match = connection.execute("SELECT state,updated_at FROM source_matches WHERE source_key=?", (key,)).fetchone()
+                    if (not source or source["updated_at"] != decision["expected_source_revision"] or
+                            not match or match["updated_at"] != decision["expected_match_revision"] or
+                            match["state"] in ACCEPTED_STATES | {'provider-id-pending', 'search-pending'} or
+                            connection.execute("SELECT 1 FROM enrichment_queue WHERE source_key=? AND status='running'",
+                                               (key,)).fetchone()):
+                        result["missing"].append(key)
+                        continue
                 category = _text(decision.get("category")).casefold()
                 if category not in CATEGORIES:
                     category = "unclassified"
@@ -3757,13 +3786,18 @@ class IPTVMovieStore:
                     ),
                 )
                 connection.execute(
-                    """INSERT INTO decision_audit(source_key,domain,previous_json,current_json,method,created_at)
-                       VALUES (?,'classification',?,?,?,?)""",
+                    """INSERT INTO decision_audit(source_key,domain,previous_json,current_json,method,job_id,created_at)
+                       VALUES (?,'classification',?,?,?,?,?)""",
                     (
                         key, json.dumps(dict(current_row), ensure_ascii=False, default=str),
-                        json.dumps(current, ensure_ascii=False), current["method"], now,
+                        json.dumps(current, ensure_ascii=False), current["method"], bulk_operation_id or '', now,
                     ),
                 )
+                if bulk_operation_id:
+                    next_state = decision["unresolved_match_state"]
+                    if next_state != 'unprocessed' or match["state"] in {'ambiguous', 'unmatched'}:
+                        self._write_match_state(connection, key, next_state, method=current["method"],
+                                                evidence=decision["evidence"])
                 result["applied"].append(key)
             if result["applied"]:
                 self._set_meta(connection, "movie_generation", _integer(self._meta(connection, "movie_generation", 0)) + 1)
@@ -3778,6 +3812,9 @@ class IPTVMovieStore:
         if mode not in {"explicit", "all-filtered", "page"}:
             raise IPTVSelectionError("invalid_selection_mode", "Choose individual sources, a page, or all filtered sources")
         filters = dict(filters or {})
+        if filters.get("review_reason") and (filters.get("review_scope") != "leftovers" or
+                                             filters.get("review_view") != "unmatched"):
+            raise IPTVSelectionError('invalid_iptv_review_reason', 'Review reasons require the combined Unmatched queue.')
         if bulk:
             return self._resolve_bulk_selection(mode, selected_keys, filters, page, page_size)
         generation = self.source_generation()
@@ -3875,7 +3912,7 @@ class IPTVMovieStore:
             rows = connection.execute(f"""SELECT s.source_key,s.provider_title,s.provider_year,s.detail_title,
                     s.detail_year,s.detail_json,s.provider_duration,s.provider_plot,s.provider_cast,s.provider_director,
                     s.updated_at AS source_revision,s.playlist_name,s.provider_tmdb_id,sc.category,
-                    sc.confidence AS classification_confidence,
+                     sc.confidence AS classification_confidence, sc.updated_at AS classification_revision,
                     sc.manual_lock AS classification_manual_lock, COALESCE(m.manual_lock,0) AS match_manual_lock,
                     m.state AS match_state,m.stale AS match_stale,m.updated_at AS match_revision
                 FROM movie_sources s JOIN source_classifications sc USING(source_key)

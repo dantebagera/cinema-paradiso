@@ -3021,7 +3021,7 @@ kbd {
 }
 
 .movie-expanded-meta span,
-.movie-expanded-facts span,
+.movie-expanded-facts div > span,
 .file-expanded-panel span {
   color: var(--text-faint);
   font-size: 0.68rem;
@@ -3100,6 +3100,16 @@ kbd {
   display: grid;
   gap: 8px;
 }
+
+.movie-expanded-release-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.movie-expanded-facts .movie-release-upcoming { color: var(--archive-amber); }
+.movie-expanded-facts .movie-release-released { color: var(--success-green); }
 
 .movie-expanded-runtime {
   justify-self: end;
@@ -4120,13 +4130,6 @@ kbd {
   margin: 0 auto;
 }
 
-.settings-panel {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: linear-gradient(180deg, #121316f5, #0d0e10f8);
-  box-shadow: inset 0 1px 0 #ffffff08, 0 20px 55px #00000026;
-  padding: var(--panel-padding);
-}
 
 .settings-summary {
   display: grid;
@@ -4181,7 +4184,7 @@ kbd {
 .settings-grid,
 .settings-integration-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
 }
 
@@ -4191,9 +4194,6 @@ kbd {
   gap: var(--space-3);
 }
 
-.settings-panel-wide {
-  min-height: 100%;
-}
 
 .player-settings-card {
   min-height: 0;
@@ -4286,6 +4286,7 @@ kbd {
 
 .player-settings-columns {
   display: grid;
+  align-items: start;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
   margin-top: var(--space-3);
@@ -4334,47 +4335,10 @@ kbd {
   gap: 10px;
 }
 
-.settings-panel-header {
-  display: grid;
-  grid-template-columns: 42px minmax(0, 1fr);
-  gap: var(--space-3);
-  align-items: start;
-  margin-bottom: 16px;
-}
 
-.settings-panel-icon {
-  display: grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  border: 1px solid #d4af3740;
-  border-radius: var(--radius-lg);
-  background: #d4af3712;
-  color: var(--projector-gold);
-}
 
-.settings-panel-header span:not(.settings-panel-icon) {
-  display: block;
-  color: var(--text-faint);
-  font-size: 0.7rem;
-  font-weight: 900;
-  text-transform: uppercase;
-}
 
-.settings-panel-header h3 {
-  margin: 2px 0 0;
-  color: var(--text-strong);
-  font-size: 1rem;
-  line-height: 1.25;
-}
 
-.settings-panel-header p {
-  max-width: 56ch;
-  margin: 6px 0 0;
-  color: var(--text-muted);
-  font-size: 0.84rem;
-  line-height: 1.55;
-}
 
 .settings-section-heading {
   display: flex;
@@ -4396,46 +4360,16 @@ kbd {
   font-size: 0.86rem;
 }
 
-.integration-card {
-  display: flex;
-  flex-direction: column;
-  min-height: 360px;
-}
 
-.integration-cyan .settings-panel-icon {
-  border-color: #06b6d455;
-  background: #06b6d414;
-  color: var(--plex-cyan);
-}
 
-.integration-gold .settings-panel-icon {
-  border-color: #d4af3755;
-  background: #d4af3714;
-  color: var(--projector-gold);
-}
 
-.integration-green .settings-panel-icon {
-  border-color: #22c55e55;
-  background: #22c55e14;
-  color: var(--success-green);
-}
 
-.integration-violet .settings-panel-icon {
-  border-color: #8b5cf655;
-  background: #8b5cf614;
-  color: var(--ai-violet);
-}
 
 .settings-field-stack {
   display: grid;
   gap: var(--space-2);
 }
 
-.integration-red .settings-panel-icon {
-  border-color: #ef444455;
-  background: #ef444414;
-  color: #ff4b4b;
-}
 
 .ollama-model-lookup {
   display: grid;
@@ -4654,8 +4588,7 @@ kbd {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
-  margin-top: auto;
-  padding-top: 16px;
+  padding-top: var(--space-2);
 }
 
 .settings-iptv-providers {
@@ -4670,15 +4603,11 @@ kbd {
   gap: 18px;
 }
 
-.settings-iptv-heading .settings-panel-header {
-  flex: 1;
-}
 
 .settings-provider-manager {
   display: grid;
   grid-template-columns: 230px minmax(0, 1fr);
   gap: 18px;
-  min-height: 420px;
   border-top: 1px solid var(--border);
   padding-top: 16px;
 }
@@ -4807,7 +4736,6 @@ kbd {
   min-height: 36px;
   padding: 0;
 }
-.workspace-controls-actions .tv-library-import-launch { width: auto; height: 36px; min-height: 36px; white-space: nowrap; }
 /* Long advanced builders keep their fields reachable without covering the viewport. */
 
 /* One presentation owner for every catalog control panel. */
@@ -5630,21 +5558,6 @@ kbd {
 
 .person-bio-backdrop {
   z-index: 90;
-}
-
-.trailer-dialog {
-  width: min(980px, 96vw);
-  max-height: 92vh;
-  overflow: auto;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-panel);
-  background: linear-gradient(180deg, #121316, #0a0a0b);
-  box-shadow: var(--shadow-pop);
-  padding: 18px;
-}
-
-.trailer-dialog-home {
-  width: min(880px, 96vw);
 }
 
 .torrent-dialog {
@@ -8855,14 +8768,7 @@ kbd {
     justify-content: space-between;
   }
 
-  .settings-panel-header {
-    grid-template-columns: 36px minmax(0, 1fr);
-  }
 
-  .settings-panel-icon {
-    width: 36px;
-    height: 36px;
-  }
 
   .settings-inline-status {
     grid-template-columns: 18px minmax(0, 1fr);
@@ -8979,3 +8885,5 @@ kbd {
     flex-direction: column;
   }
 }
+
+.settings-policy-table { min-width: 0; overflow-x: auto; }

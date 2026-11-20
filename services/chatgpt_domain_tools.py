@@ -34,7 +34,7 @@ class DomainTools:
         self.catalogue_generation = catalogue_generation
         self.schedule_feature = schedule_feature
         owners = {name: getattr(self, name) for name in (
-            'search_movies', 'resolve_people', 'resolve_companies', 'movie_details', 'collection_details',
+            'search_movies', 'lookup_movie_titles', 'resolve_people', 'resolve_companies', 'movie_details', 'collection_details',
             'list_movie_lists', 'prepare_movie_list', 'prepare_movie_state', 'prepare_movie_download',
             'prepare_movie_delete', 'search_tv', 'tv_coverage', 'tv_lists', 'prepare_tv_list', 'prepare_tv_state',
             'prepare_tv_task', 'tv_task_status', 'prepare_tv_task_cancel', 'prepare_tv_delete',
@@ -98,6 +98,39 @@ class DomainTools:
     def movie_details(self, args, context):
         return {'items': [model_safe(self.catalogue.details(str(identity))) for identity in args['ids']]}
 
+    def lookup_movie_titles(self, args, context):
+        key = 'titles_' + hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
+        job = self.store.snapshot(context.job_id)
+        pinned = job['cursor'].get('title_selection')
+        if job['request'].get('matched_result_set') or pinned and pinned['key'] != key:
+            raise ToolError('exact_selection_change_requires_user; retain the supplied titles and scope')
+        if not pinned:
+            self.store.save_checkpoint(context.job_id, 'title_selection', {'key': key, 'result_set': None})
+        generation = self.catalogue_generation()
+        saved = job['cursor'].get(key)
+        if saved and saved.get('_local_generation') != generation:
+            saved = None
+        if saved is None:
+            previous = context.private.get('previous_cursor', {}).get(key)
+            if previous and previous.get('_local_generation') == generation:
+                saved = previous
+        result = self.catalogue.lookup_titles(args['titles'], scope=args['scope'], cancel=context.private['cancel'],
+            resume=saved, checkpoint=lambda value: self.store.save_checkpoint(context.job_id, key,
+                dict(value, _local_generation=generation)))
+        result = replace(result, download_ready=bool(self.download_ready()))
+        self.store.save_result_set(context.job_id, result)
+        context.result_sets[result.id] = result
+        self.store.save_checkpoint(context.job_id, 'title_selection', {'key': key, 'result_set': result.id})
+        self.store.add_results(context.job_id, [{'domain': 'movie', 'identity': str(row.get('tmdb_id') or row.get('id')),
+            'card': dict(row)} for row in result.movies])
+        return ToolResult({'result_set': result.id, 'count': len(result.movies), 'coverage': result.coverage,
+            'entries': list(result.title_entries), 'reason': result.reason,
+            'next_step': 'Prepare the list using this result set.' if result.coverage == 'complete' else
+                'Explain every unresolved entry. Ask the user to resolve it or click Use matched movies to explicitly narrow the selection.'},
+            {'kind': 'movie-results', 'result_set': result.id, 'count': len(result.movies),
+             'coverage': result.coverage, 'reason': result.reason, 'plan': ai_control.prepare_resolved('find',
+                result_set=result, plan_store=None, provenance=context.selection.public())})
+
     def suggest_movies(self, args, context):
         from services.chatgpt_skills import load
         skill = load('F1')
@@ -107,6 +140,10 @@ class DomainTools:
         key = hashlib.sha256(json.dumps([context.job_id, args], sort_keys=True).encode()).hexdigest()
         job = self._nested_job(selection, {'prompt': args['prompt'], 'count': count,
             'count_source': 'explicit' if args['count'] else 'settings'}, key, context, self.recommender.run)
+        if (job.get('output') or {}).get('handoff') == 'ai-control':
+            return ToolResult({'handoff': 'already_in_ai_control', 'next_tool': 'cp_movie.lookup_movie_titles',
+                'message': 'This is a factual request. For supplied titles use lookup_movie_titles; '
+                           'for catalogue criteria use search_movies. Do not call suggest_movies again for this request.'})
         rows, page = [], 1
         while True:
             payload = self.store.snapshot(job['id'], page=page, page_size=100)
@@ -257,6 +294,12 @@ class DomainTools:
         result = context.result_sets.get(args.get('result_set'))
         if result is None or result.domain != 'movie':
             raise ToolError('movie_result_set_required')
+        job = self.store.snapshot(context.job_id)
+        pinned = job['cursor'].get('title_selection')
+        narrowed_source = job['request'].get('matched_result_set')
+        if (pinned and result.id != pinned['result_set'] or
+                narrowed_source and result.source_result_set != narrowed_source):
+            raise ToolError('exact_selection_change_requires_user; use the authorized selection')
         if result.coverage != 'complete':
             raise ToolError('partial_scope_requires_explicit_revision')
         return result

@@ -2,6 +2,8 @@
 from copy import deepcopy
 from dataclasses import dataclass
 import datetime
+import hashlib
+import json
 import math
 import re
 from types import MappingProxyType
@@ -18,32 +20,36 @@ class AICatalogError(ValueError):
         super().__init__(code)
 
 
-def movie_scope_decision(movie, *, today=None, include_shorts=False, include_upcoming=False, include_documentaries=True):
+def movie_scope_check(movie, *, today=None, include_shorts=False, include_upcoming=False, include_documentaries=True):
     if movie.get('media_type', 'movie') != 'movie':
-        return 'excluded'
+        return 'excluded', 'This record is not a movie.'
     release = str(movie.get('release_date') or '')
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', release):
-        return 'unresolved'
+        return 'unresolved', 'Release date is unavailable.'
     try:
         released = datetime.date.fromisoformat(release)
     except ValueError:
-        return 'unresolved'
+        return 'unresolved', 'Release date is unavailable.'
     if not include_upcoming and released > (today or datetime.date.today()):
-        return 'excluded'
+        return 'excluded', 'Upcoming releases are outside the selected scope.'
     runtime = movie.get('runtime')
     if isinstance(runtime, bool) or not isinstance(runtime, (int, float)) or not math.isfinite(runtime) or runtime <= 0:
-        return 'unresolved'
+        return 'unresolved', 'Runtime is unavailable.'
     if not include_shorts and runtime < 60:
-        return 'excluded'
+        return 'excluded', 'Runtime is below the current 60-minute minimum.'
     if not include_documentaries:
         genres = movie.get('genre_ids')
         if genres is None:
             genres = [row.get('id') for row in movie.get('genres', []) if isinstance(row, dict)]
         if not genres:
-            return 'unresolved'
+            return 'unresolved', 'Documentary classification is unavailable.'
         if '99' in {str(identity) for identity in genres}:
-            return 'excluded'
-    return 'eligible'
+            return 'excluded', 'Documentaries are outside the selected scope.'
+    return 'eligible', ''
+
+
+def movie_scope_decision(movie, **options):
+    return movie_scope_check(movie, **options)[0]
 
 
 @dataclass(frozen=True)
@@ -63,6 +69,9 @@ class ResultSet:
     local_files: tuple = ()
     library_roots: tuple = ()
     download_ready: bool = False
+    title_entries: tuple = ()
+    batch_binding: str = ''
+    source_result_set: str = ''
 
     @property
     def can_prepare_all(self):
@@ -72,9 +81,88 @@ class ResultSet:
 class AICatalog:
     def __init__(self, provider_get, *, details, person_seed=lambda plan: None,
                  filter_local=lambda rows, groups: rows, local_ready=lambda: True,
-                 project=lambda row: row, sort_rows=sort_movie_summaries):
+                 project=lambda row: row, sort_rows=sort_movie_summaries, resolve_title=None):
         self.provider_get, self.details, self.person_seed = provider_get, details, person_seed
         self.filter_local, self.local_ready, self.project, self.sort_rows = filter_local, local_ready, project, sort_rows
+        self.resolve_title = resolve_title
+
+    def lookup_titles(self, entries, *, scope, cancel, checkpoint=lambda value: None, resume=None):
+        """Resolve an explicit selection through the native identity owner, without inference."""
+        if (not isinstance(entries, list) or not entries or any(
+                not isinstance(row, dict) or set(row) != {'title', 'year'} or
+                not isinstance(row['title'], str) or not row['title'].strip() or len(row['title']) > 240 or
+                not isinstance(row['year'], str) or not re.fullmatch(r'(?:[12][0-9]{3})?', row['year'])
+                for row in entries)):
+            raise AICatalogError('invalid_title_selection')
+        if (not isinstance(scope, dict) or set(scope) != {'include_shorts', 'include_upcoming', 'include_documentaries'}
+                or any(type(v) is not bool for v in scope.values())):
+            raise AICatalogError('invalid_movie_scope')
+        if self.resolve_title is None:
+            raise AICatalogError('title_lookup_unavailable')
+        entries = [dict(title=row['title'].strip(), year=row['year']) for row in entries]
+        binding = hashlib.sha256(json.dumps([entries, scope], sort_keys=True).encode()).hexdigest()
+        if resume and resume.get('binding') != binding:
+            raise AICatalogError('catalogue_resume_scope_changed')
+        saved = {row['position']: row for row in (resume or {}).get('entries', [])}
+        old_movies = {str(row.get('tmdb_id') or row.get('id')): row for row in (resume or {}).get('movies', [])}
+        outcomes, movies, seen, repeated = [], [], set(), {}
+        for position, entry in enumerate(entries):
+            if cancel.is_set():
+                raise AICatalogError('cancelled')
+            prior = saved.get(position)
+            key = (entry['title'].casefold(), entry['year'])
+            movie = None
+            if prior and prior['status'] not in ('failed', 'unresolved'):
+                row = dict(prior)
+                movie = old_movies.get(row.get('tmdb_id'))
+            elif key in repeated:
+                row, movie = repeated[key]
+                row = dict(row, position=position, **entry)
+            else:
+                row = dict(entry, position=position)
+                try:
+                    resolved = self.resolve_title(entry)
+                    status = resolved.get('status')
+                    if status == 'matched':
+                        raw, movie = resolved['raw'], resolved['card']
+                        identity = str(movie.get('tmdb_id') or movie.get('id') or '')
+                        if not identity or identity != str(raw.get('id')):
+                            raise AICatalogError('invalid_resolved_identity')
+                        decision, reason = movie_scope_check(raw, **scope)
+                        row.update(status='matched' if decision == 'eligible' else decision, reason=reason,
+                                   tmdb_id=identity)
+                    elif status in ('ambiguous', 'not_found'):
+                        row.update(status=status, reason='More than one plausible identity or insufficient matching evidence.'
+                                   if status == 'ambiguous' else 'No matching movie was found.')
+                    else:
+                        raise AICatalogError('invalid_title_lookup_result')
+                except Exception:
+                    row.update(status='failed', reason='Movie lookup failed. Retry to check this title again.')
+                    movie = None
+            if row['status'] in ('matched', 'duplicate'):
+                identity = row['tmdb_id']
+                if movie is None:
+                    raise AICatalogError('catalogue_resume_unavailable')
+                row['status'] = 'duplicate' if identity in seen else 'matched'
+                row['reason'] = 'Already included in this selection.' if identity in seen else ''
+                if identity not in seen:
+                    movies.append(dict(movie))
+                    seen.add(identity)
+            outcomes.append(row)
+            repeated[key] = (row, movie)
+            # Keep evidence for later completed rows even if this retry stops early.
+            remaining = [value for index, value in saved.items() if index > position]
+            cached_movies = dict(old_movies)
+            cached_movies.update({str(value.get('tmdb_id') or value.get('id')): value for value in movies})
+            checkpoint({'binding': binding, 'entries': outcomes + remaining, 'movies': list(cached_movies.values())})
+        if cancel.is_set():
+            raise AICatalogError('cancelled')
+        unresolved = sum(row['status'] not in ('matched', 'duplicate', 'excluded') for row in outcomes)
+        excluded = sum(row['status'] == 'excluded' for row in outcomes)
+        partial = bool(unresolved or excluded)
+        return ResultSet(uuid.uuid4().hex, binding, tuple(movies), 'partial' if partial else 'complete',
+            'exact_selection_incomplete' if partial else None, 0, 0, len(entries), excluded, unresolved,
+            str(len(entries)), title_entries=tuple(outcomes), batch_binding=binding)
 
     def resolve_company(self, text, *, page=1):
         if not isinstance(text, str) or not text.strip() or isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= 500:

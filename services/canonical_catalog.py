@@ -83,6 +83,14 @@ def _projection_value(metadata, field):
     return default
 
 
+def _snapshot_source_details(snapshot):
+    try:
+        details = json.loads(snapshot.get("source_json") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return details if isinstance(details, dict) else {}
+
+
 def canonical_card_projection(metadata):
     metadata = dict(metadata or {})
     projected = {
@@ -1223,16 +1231,12 @@ class CanonicalCatalog:
         for movie in movie_rows:
             path_key = movie["path_key"]
             snapshot = chosen.get(path_key, {})
-            original_metadata = next((candidate for candidate in snapshots_by_movie.get(movie["movie_key"], [])
-                                      if candidate["snapshot_key"] == f"tmdb:{movie.get('tmdb_id')}"), snapshot)
+            tmdb_snapshot = next((candidate for candidate in snapshots_by_movie.get(movie["movie_key"], [])
+                                  if candidate["snapshot_key"] == f"tmdb:{movie.get('tmdb_id')}"), {})
+            original_metadata = tmdb_snapshot or snapshot
             snapshot_key = snapshot.get("snapshot_key", "")
             selected_snapshot_present = selected_present.get(path_key, False)
-            source_details = {}
-            if include_details and snapshot.get("source_json"):
-                try:
-                    source_details = json.loads(snapshot["source_json"])
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    source_details = {}
+            source_details = _snapshot_source_details(snapshot) if include_details else {}
             requested = _text(movie.get("requested_enrichment_status")).lower()
             selected_complete = bool(
                 selected_snapshot_present and snapshot.get("details_state") == "complete"
@@ -1280,6 +1284,10 @@ class CanonicalCatalog:
                 "keywords": keywords.get(snapshot_key, []),
             }
             if include_details:
+                tmdb_details = source_details if snapshot is tmdb_snapshot else _snapshot_source_details(tmdb_snapshot)
+                schedule = tmdb_details.get("release_schedule")
+                if isinstance(schedule, dict):
+                    canonical["release_schedule"] = schedule
                 plex_candidates = [
                     row for row in snapshots_by_movie.get(movie["movie_key"], []) if row["provider"] == "plex"
                 ]

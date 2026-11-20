@@ -62,16 +62,17 @@ def register_tv_routes(app, services, enabled, player_manager, acquisition=None,
         def search():
             data = request.get_json(silent=True) or {}
             scope = data.get('scope')
+            cards = data.get('view') == 'cards'
             owner = services()['search']
             if acquisition:
                 owner.profile = lambda: acquisition().acquisition.profile('safe-hd')
             if scope == 'library':
                 extras = dict(data.get('extras') or {})
                 extras['monitored_ids'] = monitoring().monitored_tmdb_ids() if monitoring else set()
-                return owner.library(data['query'], data.get('page', 1), data.get('page_size', 24), extras)
+                return owner.library(data['query'], data.get('page', 1), data.get('page_size', 24), extras, cards=cards)
             if scope != 'discover':
                 raise ValueError('Search scope must be library or discover')
-            result = owner.discover(data['query'], data.get('page', 1), data.get('page_size', 20))
+            result = owner.discover(data['query'], data.get('page', 1), data.get('page_size', 20), cards=cards)
             monitored = monitoring().monitored_tmdb_ids() if monitoring else set()
             for item in result['items']:
                 item['monitored'] = item['tmdb_id'] in monitored

@@ -45,7 +45,7 @@ import {
   compileDiscoverSimpleQuery, createEmptyQuery, normalizeAdvancedQuery, querySignature, yearRangeDraft
 } from '../search/advancedSearchModel.js';
 import {
-  DiscoverMovieCard, MovieExpandedCuration, MovieExpandedDetails, MovieExpandedFacts, MoviePlotDetailsButton, OwnedFileDetailsButton, PosterEditButton, PosterStateControls
+  DiscoverMovieCard, MovieExpandedCuration, MovieExpandedDetails, MovieExpandedFacts, MoviePlotDetailsButton, MovieReviewsButton, OwnedFileDetailsButton, PosterEditButton, PosterStateControls
 } from '../../components/SharedMovieCards.jsx';
 import TorrentActions from '../../components/TorrentActions.jsx';
 import { UnifiedMovieCard } from '../../components/movie-card/MovieCard.jsx';
@@ -1219,6 +1219,11 @@ export default function DiscoverWorkspace({
       setDiscoverOwnershipFilter('all');
       setDiscoverHistory(history);
       loadRelatedContext(context, { expandedMovie: relationshipRequest.selectedMovie || null });
+      return;
+    }
+    if (relationshipRequest.type === 'list') {
+      browseList('explore', relationshipRequest.movie, relationshipRequest.list)
+        .finally(() => setIsNavigatingDiscoverContext(false));
       return;
     }
     if (relationshipRequest.type === 'collection') {
@@ -2954,6 +2959,7 @@ function IndexerMovieCard({
             <Button type="button"  onClick={() => onTrailer(movie)}>
               <Film size={15} /> Trailer
             </Button>
+            <MovieReviewsButton movie={displayMovie} />
             <MoviePlotDetailsButton movie={displayMovie} />
           </div>
           <MovieExpandedFacts movie={displayMovie} details={displayDetails} />

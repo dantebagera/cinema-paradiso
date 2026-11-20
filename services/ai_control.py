@@ -708,10 +708,17 @@ def prepare_resolved(action, *, result_set, list_name='', plan_store, provenance
         return _state('needs_clarification', 'Enter a name for the new list.')
     items = [_movie_preview_item(movie) for movie in result_set.movies]
     if not items:
-        return _state('no_matches', 'No verified movies matched the requested scope.')
+        return dict(_state('no_matches', 'No verified movies matched the requested scope.'),
+                    title_entries=list(result_set.title_entries), result_set_id=result_set.id,
+                    coverage=result_set.coverage)
     plan = _assemble_movie_plan(action, items, list_name=str(list_name or '').strip(), plan_store=None, provenance=provenance)
     if plan.get('state') == 'valid_plan':
         plan.update(result_set_id=result_set.id, query_fingerprint=result_set.query_fingerprint, coverage=result_set.coverage)
+        if result_set.title_entries:
+            plan.update(title_entries=list(result_set.title_entries), source_result_set=result_set.source_result_set,
+                        can_use_matched=result_set.coverage != 'complete' and bool(result_set.movies))
+        if result_set.source_result_set:
+            plan['warnings'] = ['You chose to use only the verified matches. Other input titles are listed below and will not be saved.']
         if result_set.coverage != 'complete':
             plan['warnings'] = ['Source coverage is incomplete; these are the retrieved results only.']
         return _store_or_return(plan, plan_store)

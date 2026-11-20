@@ -232,6 +232,13 @@ export default function AIControlWorkspace({
       <AIJobStatus operation={gpt} title="AI Control conversation" />
       {gpt.job?.output?.message && <p className="library-status">{gpt.job.output.message}</p>}
       <AIReadViews views={gpt.job?.output?.views} followed={followed} notify={notify} onPlay={onPlay} onStream={onStream}
+        busy={submitting} onUseMatched={async resultSet => {
+          if (submitting) return;
+          try { await gpt.start('/api/ai/control/turns', {
+            prompt: 'Use matched movies only from this reviewed selection. Prepare the requested list using this narrowed selection; ask for its name if it has not been supplied.',
+            matched_result_set: resultSet
+          }); } catch { /* Existing job status displays the failure. */ }
+        }}
         streamingAvailable={streamingAvailable} streamingLabel={streamingLabel} onFindTorrent={onFindTorrent}
         onOpenTrailer={onOpenTrailer} onFollow={onFollow} onEditPoster={onEditPoster} onOpenFileDetails={onOpenFileDetails}
         onOpenDiscoverPerson={onOpenDiscoverPerson} onOpenDiscoverCollection={onOpenDiscoverCollection} />

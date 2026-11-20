@@ -1,8 +1,26 @@
 """Local JSON admission and composition for the Movie YouTube source."""
+import re
 from flask import jsonify
 from services.ai_routes import local_json
 from services.ai_provider import AIProviderError
 from services.youtube_playlist import YouTubePlaylistError
+
+
+def register_youtube_review_routes(app, youtube):
+    @app.post('/api/youtube/review-search')
+    @local_json(max_bytes=4096)
+    def youtube_review_search(data):
+        if set(data) - {'title', 'year', 'page_token'} or any(not isinstance(value, str) for value in data.values()):
+            raise AIProviderError('invalid_search_request')
+        title = data.get('title', '').strip()
+        year = data.get('year', '')
+        token = data.get('page_token', '')
+        if not 1 <= len(title) <= 300 or (year and not re.fullmatch(r'[0-9]{4}', year)) or len(token) > 512:
+            raise AIProviderError('invalid_search_request')
+        try:
+            return jsonify(youtube.search_reviews(title, year, token))
+        except YouTubePlaylistError as error:
+            return jsonify(error={'code': 'youtube_search_failed', 'message': str(error)}), 422
 
 
 def register_youtube_movie_routes(app, search_factory, provider, jobs_factory, check_permission):

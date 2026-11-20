@@ -27,6 +27,7 @@ FORBIDDEN_NAMES = {
     "canonical_catalog.db",
 }
 FORBIDDEN_ROOTS = {
+    "%systemdrive%",  # Generated Windows caches can land under this literal path.
     "cache",
     "data",
     "downloads",

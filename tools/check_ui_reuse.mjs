@@ -10,10 +10,10 @@ const traverse = traverseModule.default;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const hash = text => crypto.createHash('sha256').update(text.replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 20);
 const ownerFiles = new Set(['src/components/ui/Button.jsx', 'src/components/ui/Badge.jsx',
-  'src/components/ui/FormField.jsx', 'src/components/ui/DialogShell.jsx', 'src/components/ui/SectionTabs.jsx',
+  'src/components/ui/FormField.jsx', 'src/components/ui/DialogShell.jsx', 'src/components/ui/SectionTabs.jsx', 'src/components/ui/SettingsPanel.jsx',
   'src/components/WorkspaceEmptyState.jsx', 'src/features/search/SearchField.jsx']);
 const sharedNames = new Set(['Button', 'StreamButton', 'ActionLink', 'Badge', 'Input', 'Select', 'Textarea', 'FormField',
-  'DialogShell', 'DialogHeader', 'DialogActions', 'SectionTabs', 'SectionTab', 'WorkspaceEmptyState', 'SearchField']);
+  'DialogShell', 'DialogHeader', 'DialogActions', 'SectionTabs', 'SectionTab', 'SettingsPanel', 'WorkspaceEmptyState', 'SearchField']);
 const appearance = /^(?:background(?:-.*)?|color|border(?:-.*)?|box-shadow|font(?:-.*)?|text-shadow)$/;
 
 // Existing specialized controls are bounded by exact signatures AND occurrence counts.
@@ -39,7 +39,7 @@ export function presentationSites(file, source, sharedClasses = new Set()) {
       const ordinaryField = ['input', 'select', 'textarea'].includes(tag) && !['checkbox', 'radio', 'range', 'file', 'color', 'hidden'].includes(type);
       const classes = n.attributes.find(a => a.name?.name === 'className');
       const classText = classes ? source.slice(classes.start, classes.end) : '';
-      const duplicateShell = /^[a-z]/.test(tag || '') && /(?:['"`\s])(?:btn|mini-action|primary-button|secondary-button|unified-chip|unified-status-chip|status-badge|dialog-field|dialog-header|dialog-actions|small-dialog|empty-state|iptv-empty|discover-tabs|library-search)(?:['"`\s])/.test(classText);
+      const duplicateShell = /^[a-z]/.test(tag || '') && /(?:['"`\s])(?:btn|mini-action|primary-button|secondary-button|unified-chip|unified-status-chip|status-badge|dialog-field|dialog-header|dialog-actions|small-dialog|empty-state|iptv-empty|discover-tabs|library-search|settings-panel)(?:['"`\s])/.test(classText);
       const nativeDialog = /^[a-z]/.test(tag || '') && (tag === 'dialog' || n.attributes.some(a => a.name?.name === 'role' && ['dialog', 'alertdialog'].includes(a.value?.value)));
       if (tag === 'button' || ordinaryField || duplicateShell || nativeDialog) {
         const fn = p.findParent(x => x.isFunctionDeclaration() || x.isVariableDeclarator());

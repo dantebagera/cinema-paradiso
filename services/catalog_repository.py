@@ -47,6 +47,7 @@ NON_CARD_FIELDS_BY_DOCUMENT = {
     },
     "app_metadata/tmdb_metadata.json": {
         "release_years_checked_at",
+        "tmdb_rating_checked_at",
     },
 }
 
@@ -647,6 +648,27 @@ class CatalogRepository:
 
     def upsert_record(self, name, key, record):
         return self.upsert_records(name, {str(key): record})[str(key)]
+
+    def save_tmdb_rating_updates(self, observations):
+        """Merge vote pairs into the same provider rows that own Library card stars."""
+        name = 'app_metadata/tmdb_metadata.json'
+        with self._lock:
+            records = self.get_records(name, observations)
+            updates = {}
+            for tmdb_id, (expected, rating, votes, checked_at) in observations.items():
+                current = records.get(tmdb_id)
+                if current is None or current != expected:
+                    continue
+                if (current.get('tmdb_rating'), current.get('tmdb_vote_count')) == (rating, votes):
+                    continue
+                updated = {**current, 'tmdb_rating': rating, 'tmdb_vote_count': votes,
+                           'tmdb_rating_checked_at': checked_at}
+                if 'vote_average' in updated:
+                    updated['vote_average'] = float(rating or 0)
+                if 'vote_count' in updated:
+                    updated['vote_count'] = votes
+                updates[tmdb_id] = updated
+            return list(self.upsert_records(name, updates))
 
     def get_record(self, name, key, fallback=None):
         name = str(name).replace("\\", "/")

@@ -1,4 +1,6 @@
 import Button from '../../components/ui/Button.jsx';
+import SettingsPanel from '../../components/ui/SettingsPanel.jsx';
+import { Tv } from 'lucide-react';
 import FormField, { Textarea } from '../../components/ui/FormField.jsx';
 import { useEffect, useState } from 'react';
 import { fetchJson } from '../../api/client.js';
@@ -33,11 +35,11 @@ export default function TVSettings({ notify }) {
     finally { setBusy(false); }
   }
 
-  return <section id="settings-tv" className="settings-panel integration-card integration-gold">
-    <div><strong>Native TV library</strong><p>Keep series, episodes, files, and progress in the separate TV catalog.</p></div>
-    <label className="settings-toggle"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /><span><strong>Enable native TV</strong><small>Shows TV in Library, Discover, Home, and Downloads.</small></span></label>
+  return <SettingsPanel id="settings-tv" className="integration-gold" icon={Tv} title="Native TV library" label="Library"
+    text="Keep series, episodes, files, and progress in the separate TV catalog."
+    feedback={error ? <p role="alert">{error}</p> : null}>
+    <label className="settings-checkbox-field"><input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} /><span><strong>Enable native TV</strong><small>Shows TV in Library, Discover, Home, and Downloads.</small></span></label>
     <FormField ><span>TV library roots</span><Textarea rows="3" value={roots} onChange={(event) => setRoots(event.target.value)} placeholder="One existing folder per line" /><small>Local and Plex-discovered files must stay inside these folders.</small></FormField>
-    {error ? <p role="alert">{error}</p> : null}
     <Button variant="primary" type="button"  disabled={busy} onClick={save}>{busy ? 'Saving…' : 'Save TV settings'}</Button>
-  </section>;
+  </SettingsPanel>;
 }

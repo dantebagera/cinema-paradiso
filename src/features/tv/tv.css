@@ -535,10 +535,6 @@
     gap: var(--workspace-section-gap)
 }
 
-.tv-library-import-launch {
-    white-space: nowrap
-}
-
 dialog.tv-library-import {
     width: min(1100px, calc(100vw - 160px));
     max-height: 82vh;

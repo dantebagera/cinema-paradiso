@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import json
 import re
 
-from services.advanced_search import query_json_schema
+from services.advanced_search import AdvancedSearchValidationError, query_json_schema
 from services.chatgpt_skills import object_schema, array_schema, validate_schema
 
 
@@ -70,9 +70,18 @@ def _definition(namespace, name, parameters, *, kind='read', domain=None, descri
 
 
 DEFINITIONS = [
+    _definition('cp_movie', 'lookup_movie_titles', {
+        'titles': {'type': 'array', 'minItems': 1, 'items': object_schema({
+            'title': {'type': 'string', 'minLength': 1, 'maxLength': 240},
+            'year': {'type': 'string', 'pattern': '^(?:[12][0-9]{3})?$'}})},
+        'scope': object_schema({'include_shorts': BOOL, 'include_upcoming': BOOL, 'include_documentaries': BOOL})},
+        domain='movie', description='Look up an exact supplied selection of movie titles and years in one batch. '
+        'Preserve order; no recommendations or substitutions. Returns one verified result set and every input outcome.'),
     _definition('cp_movie', 'search_movies', {'query': query_json_schema('discover'), 'count': COUNT,
         'scope': object_schema({'include_shorts': BOOL, 'include_upcoming': BOOL, 'include_documentaries': BOOL})}, domain='movie'),
-    _definition('cp_movie', 'suggest_movies', {'prompt': text(12000), 'count': COUNT}, domain='movie'),
+    _definition('cp_movie', 'suggest_movies', {'prompt': text(12000), 'count': COUNT}, domain='movie',
+        description='Recommend movies for subjective tastes. Never use for supplied titles; use lookup_movie_titles. '
+        'Use search_movies for factual catalogue criteria such as a studio or director.'),
     _definition('cp_movie', 'resolve_people', {'text': text(), 'role': enum('actor', 'director', 'writer'), 'page': PAGE}, domain='movie'),
     _definition('cp_movie', 'resolve_companies', {'text': text(), 'page': PAGE}, domain='movie'),
     _definition('cp_movie', 'movie_details', {'ids': array_schema(ID, maximum=20)}, domain='movie'),
@@ -209,7 +218,10 @@ class ChatGPTTools:
         dependencies = arguments.get('depends_on', [])
         if set(dependencies) - {row.get('action_id') or row.get('plan_id') for row in context.prepared}:
             raise ToolError('unknown_action_dependency')
-        result = self.owners[definition['name']](arguments, context)
+        try:
+            result = self.owners[definition['name']](arguments, context)
+        except AdvancedSearchValidationError:
+            raise ToolError('invalid_search_query; use lookup_movie_titles for an exact title selection') from None
         if not isinstance(result, ToolResult):
             result = ToolResult(result)
         safe = model_safe(result.model)

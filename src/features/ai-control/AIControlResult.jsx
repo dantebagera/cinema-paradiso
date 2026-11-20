@@ -45,6 +45,7 @@ export default function AIControlResult({
   onOpenDiscoverPerson,
   onOpenDiscoverCollection,
   cardsRenderer,
+  onUseMatched,
   readOnly = false
 }) {
   const plan = aiControlPlan;
@@ -174,12 +175,28 @@ export default function AIControlResult({
           <p className="screen-kicker">{plan.state || 'AI Control'}</p>
           <h3>{plan.summary || plan.message || 'Command result'}</h3>
           {plan.message && <p>{plan.message}</p>}
-          {ready && <p>{customizedSelection ? `Customized selection: ${formatCount(selectedCount)} of ${formatCount(rows.length)} results.` : `Exact command selection: all ${formatCount(rows.length)} results.`}</p>}
+          {ready && <p>{plan.title_entries?.length && plan.coverage === 'partial'
+            ? `Verified matches: ${formatCount(rows.length)} unique movies from ${formatCount(plan.title_entries.length)} requested entries.`
+            : customizedSelection ? `Customized selection: ${formatCount(selectedCount)} of ${formatCount(rows.length)} results.` : `Exact command selection: all ${formatCount(rows.length)} results.`}</p>}
         </div>
       </div>
       {(plan.warnings || []).map((warning) => (
         <div className="library-status library-status-warning" key={warning}><AlertTriangle size={16} /> {warning}</div>
       ))}
+      {plan.title_entries?.length > 0 && <section aria-label="Requested movie outcomes">
+        <h3>Requested movies</h3>
+        <ol>{plan.title_entries.map((entry, index) => <li key={entry.position ?? index}>
+          <strong>{entry.title}{entry.year ? ` (${entry.year})` : ''}</strong>
+          {' — '}{({ matched: 'Matched', duplicate: 'Already included', ambiguous: 'Needs clarification',
+            not_found: 'Not found', excluded: 'Outside selected scope', unresolved: 'Missing metadata', failed: 'Lookup failed' })[entry.status] || entry.status}
+          {entry.reason ? `: ${entry.reason}` : ''}
+        </li>)}</ol>
+        {plan.can_use_matched && onUseMatched && <>
+          <p className="settings-empty-note">Some requested titles are unresolved or excluded. Resolve them in a follow-up,
+            or explicitly use only the verified matches. You will still review and confirm the list before it is saved.</p>
+          <Button type="button" disabled={busy} onClick={() => onUseMatched(plan.result_set_id)}>Use matched movies</Button>
+        </>}
+      </section>}
       {ready && (
         <AIControlPagination
           pageLabel={pageLabel}

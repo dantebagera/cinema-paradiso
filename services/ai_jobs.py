@@ -28,6 +28,7 @@ BULK_OUTCOMES = ('verified', 'unmatched', 'categorized', 'review', 'failed')
 BULK_APPLY_ACTIVE = frozenset(('running', 'stopping', 'interrupted'))
 _STALE_CATALOG_MESSAGES = ('iptv_selection_changed', 'The provider catalog changed. Start a new review.')
 _APPLY_STATE = "coalesce(json_extract(payload,'$.apply_state'),'')"
+_CATEGORY_APPLY_STATE = "coalesce(json_extract(payload,'$.classification_apply_state'),'')"
 _OUTCOME = "json_extract(payload,'$.outcome')"
 _SEARCH_RECHECK = f"""{_OUTCOME}='review' AND json_extract(payload,'$.category')='film'
     AND {_APPLY_STATE} IN ('','stale') AND json_type(payload,'$.evidence.interpretation')='object'
@@ -41,17 +42,37 @@ _SEARCH_LIMIT_MESSAGES = (BULK_SEARCH_LIMIT_REASON,
 _VERIFIED_FILM = f"""({_OUTCOME}='verified' AND json_extract(payload,'$.category')='film'
     AND json_type(payload,'$.candidate_tmdb_id')='integer' AND json_extract(payload,'$.candidate_tmdb_id')>0
     AND coalesce(json_extract(payload,'$.match_manual_lock'),0)=0)"""
+_APPLY_ISSUES = "('locked','skipped','failed','stale')"
+_ATTENTION_REASONS = {
+    'unmatched': f"{_OUTCOME}='unmatched' AND {_APPLY_STATE}<>'applied'",
+    'review': f"{_OUTCOME}='review' AND {_APPLY_STATE}<>'applied'",
+    'issue': f"({_OUTCOME}='failed' AND {_APPLY_STATE}<>'applied') OR "
+             f"{_APPLY_STATE} IN {_APPLY_ISSUES} OR {_CATEGORY_APPLY_STATE} IN {_APPLY_ISSUES}",
+}
+_CLASSIFICATION_PENDING = (
+    f"{_OUTCOME} IN ('categorized','unmatched','review') AND {_APPLY_STATE}='' AND {_CATEGORY_APPLY_STATE}='' "
+    "AND json_extract(payload,'$.category') NOT IN ('unclassified',json_extract(payload,'$.previous_category')) "
+    "AND json_extract(payload,'$.classification_confidence')>=0.9 "
+    "AND coalesce(json_extract(payload,'$.locked'),0)=0 AND coalesce(json_extract(payload,'$.match_manual_lock'),0)=0"
+)
 _BULK_REVIEW = {
     'pending_matches': f"{_VERIFIED_FILM} AND {_APPLY_STATE}=''",
     'applied': f"{_APPLY_STATE}='applied'",
-    'needs_attention': f"({_OUTCOME} IN ('unmatched','review','failed') AND {_APPLY_STATE}<>'applied') OR {_APPLY_STATE} IN ('locked','skipped','failed','stale')",
-    'classifications': f"{_OUTCOME} IN ('categorized','unmatched','review') AND {_APPLY_STATE}='' "
-                       "AND json_extract(payload,'$.category') NOT IN ('unclassified',json_extract(payload,'$.previous_category')) "
-                       "AND json_extract(payload,'$.classification_confidence')>=0.9 "
-                       "AND coalesce(json_extract(payload,'$.locked'),0)=0 AND coalesce(json_extract(payload,'$.match_manual_lock'),0)=0",
+    'needs_attention': ' OR '.join(f'({condition})' for condition in _ATTENTION_REASONS.values()),
+    'classifications': f"({_CLASSIFICATION_PENDING}) OR {_CATEGORY_APPLY_STATE}<>''",
     'retry_failed': f"{_VERIFIED_FILM} AND {_APPLY_STATE}='failed' AND json_extract(payload,'$.apply_retryable')=1",
 }
 _APPLY_VIEWS = {'verified_pending': 'pending_matches', 'retry_failed': 'retry_failed'}
+AUTOMATIC_CATEGORY_SCOPE = 'automatic_categories'
+_AUTOMATIC_CATEGORY_PENDING = (
+    f"({_CLASSIFICATION_PENDING}) AND json_extract(payload,'$.classification_automatic')=1"
+)
+
+
+def _bulk_apply_predicate(scope):
+    if scope == AUTOMATIC_CATEGORY_SCOPE:
+        return _AUTOMATIC_CATEGORY_PENDING
+    return _BULK_REVIEW[_APPLY_VIEWS[scope]]
 
 
 class AIJobError(RuntimeError):
@@ -90,7 +111,8 @@ def bulk_failed_after_sync(job):
     return (supports_bulk_catalog_resume(job['request']) and _stale_catalog_failure(job['state'], job.get('message'))
             and (job['accepted_count'] < len(job['request']['selection_snapshot']['source_keys'])
                  or _unfinished_search_recheck(job['cursor'])
-                 or bool(job['cursor'].get('bulk_automatic_pending'))))
+                 or bool(job['cursor'].get('bulk_automatic_pending'))
+                 or bool(job['cursor'].get('bulk_classification_pending'))))
 
 
 def bulk_extra_calls(request, cursor):
@@ -291,9 +313,11 @@ class AIJobStore:
                 (account_id, except_id, provider_id)).fetchone():
             raise AIJobError('bulk_job_already_active')
 
-    def snapshot(self, job_id, *, page=1, page_size=20, cursor=None, review_view=None):
+    def snapshot(self, job_id, *, page=1, page_size=20, cursor=None, review_view=None, review_reason=''):
         if isinstance(page, bool) or not isinstance(page, int) or page < 1 or not isinstance(page_size, int) or not 1 <= page_size <= 100:
             raise AIJobError('invalid_page', 400)
+        if review_reason and (review_view != 'needs_attention' or review_reason not in _ATTENTION_REASONS):
+            raise AIJobError('invalid_bulk_review_reason', 400)
         if cursor is not None:
             try:
                 token = json.loads(base64.urlsafe_b64decode(cursor + '=' * (-len(cursor) % 4)))
@@ -314,13 +338,18 @@ class AIJobStore:
                     raise AIJobError('invalid_bulk_review_view', 400)
                 counts_sql = ', '.join(f"count(CASE WHEN domain='iptv' AND ({condition}) THEN 1 END) AS {name}"
                                        for name, condition in _BULK_REVIEW.items())
+                predicate = f" AND domain='iptv' AND ({_BULK_REVIEW[review_view]})"
+                if review_reason:
+                    predicate += f' AND ({_ATTENTION_REASONS[review_reason]})'
+                    counts_sql += f', count(CASE WHEN 1 {predicate} THEN 1 END) AS filtered_total'
                 counts = connection.execute(f'SELECT count(*) AS total, {counts_sql} FROM result_items WHERE job_id=?',
                                             (job_id,)).fetchone()
                 count = counts['total']
-                view_count = counts[review_view]
+                view_count = counts['filtered_total'] if review_reason else counts[review_view]
                 page = min(page, max(1, (view_count + page_size - 1) // page_size))
                 filters = {'review_counts': {name: counts[name] for name in _BULK_REVIEW}, 'review_view': review_view}
-                predicate = f" AND domain='iptv' AND ({_BULK_REVIEW[review_view]})"
+                if review_view == 'needs_attention':
+                    filters.update(review_reason=review_reason, review_total=view_count)
             else:
                 view_count = count = connection.execute('SELECT count(*) FROM result_items WHERE job_id=?', (job_id,)).fetchone()[0]
                 predicate = ''
@@ -417,13 +446,15 @@ class AIJobStore:
             if reconcile_cancelled:
                 return None
             self._guard_bulk_apply(cursor)
-            count = cursor.get('bulk_automatic_pending', 0)
-            if not count:
-                return None
-            first, last = cursor['bulk_automatic_range']
-            return self._new_bulk_apply(connection, job_id, cursor,
-                {'request_key': uuid.uuid4().hex, 'scope': 'verified_pending', 'revision': row['revision'],
-                 'total': count}, last, automatic=True, start=first - 1)
+            for scope, prefix in (('verified_pending', 'bulk_automatic'),
+                                  (AUTOMATIC_CATEGORY_SCOPE, 'bulk_classification')):
+                count = cursor.get(f'{prefix}_pending', 0)
+                if count:
+                    first, last = cursor[f'{prefix}_range']
+                    return self._new_bulk_apply(connection, job_id, cursor,
+                        {'request_key': uuid.uuid4().hex, 'scope': scope, 'revision': row['revision'],
+                         'total': count}, last, automatic=True, start=first - 1)
+            return None
 
     def claim_bulk_apply(self, job_id, scope, revision, count, request_key, *, validate=lambda: None):
         if (not isinstance(scope, str) or scope not in _APPLY_VIEWS or
@@ -503,7 +534,7 @@ class AIJobStore:
             yield stopping
 
     def bulk_apply_chunk(self, job_id, apply):
-        predicate = _BULK_REVIEW[_APPLY_VIEWS[apply['scope']]]
+        predicate = _bulk_apply_predicate(apply['scope'])
         with self._connection() as connection:
             return [dict(json.loads(row['payload']), result_position=row['position']) for row in connection.execute(
                 f"""SELECT position,payload FROM result_items WHERE job_id=? AND domain='iptv' AND position>? AND position<=?
@@ -527,17 +558,20 @@ class AIJobStore:
 
     @staticmethod
     def _record_bulk_apply_outcomes(connection, job_id, cursor, apply, rows, *, advance):
+        classification = apply['scope'] == AUTOMATIC_CATEGORY_SCOPE
+        field = 'classification_apply' if classification else 'apply'
+        prefix = 'bulk_classification' if classification else 'bulk_automatic'
         for proposal, outcome, message, retryable in rows:
-            connection.execute("""UPDATE result_items SET payload=json_set(payload,'$.apply_state',?,
-                '$.apply_reason',?,'$.apply_retryable',json(?),'$.apply_id',?)
+            connection.execute(f"""UPDATE result_items SET payload=json_set(payload,'$.{field}_state',?,
+                '$.{field}_reason',?,'$.{field}_retryable',json(?),'$.apply_id',?)
                 WHERE job_id=? AND domain='iptv' AND identity=?""",
                 (outcome, message, _json(retryable), apply['id'], job_id, proposal['source_key']))
             apply['counts'][outcome] += 1
             if apply.get('automatic'):
-                cursor['bulk_automatic_pending'] = max(0, cursor.get('bulk_automatic_pending', 0) - 1)
-                if not cursor['bulk_automatic_pending']:
-                    cursor.pop('bulk_automatic_range', None)
-                counts = cursor.setdefault('bulk_automatic_counts', dict.fromkeys(apply['counts'], 0))
+                cursor[f'{prefix}_pending'] = max(0, cursor.get(f'{prefix}_pending', 0) - 1)
+                if not cursor[f'{prefix}_pending']:
+                    cursor.pop(f'{prefix}_range', None)
+                counts = cursor.setdefault(f'{prefix}_counts', dict.fromkeys(apply['counts'], 0))
                 counts[outcome] += 1
             elif apply['scope'] == 'retry_failed' and proposal.get('bulk_automatic') and outcome != 'failed':
                 counts = cursor['bulk_automatic_counts']
@@ -878,6 +912,10 @@ class AIJobStore:
                     allowed_apply_states = (None, '', 'stale') if recheck_work is not None else (None, '')
                     if previous.get('apply_state') not in allowed_apply_states or previous.get('evidence', {}).get('recovery'):
                         raise AIJobError('recovery_already_settled')
+                    if recheck_work is not None and previous.get('classification_apply_state') == 'applied':
+                        card = {**card, 'classification_apply_state': 'applied',
+                                'classification_previous_category': previous.get(
+                                    'classification_previous_category', previous['previous_category'])}
                     connection.execute('UPDATE result_items SET payload=? WHERE job_id=? AND domain=? AND identity=?',
                                        (_json(card), job_id, domain, identity))
                     counts[previous['outcome']] -= 1
@@ -901,9 +939,14 @@ class AIJobStore:
     @staticmethod
     def _track_bulk_automatic(checkpoint, card, position):
         if card.get('bulk_automatic') and card['outcome'] == 'verified':
-            checkpoint['bulk_automatic_pending'] = checkpoint.get('bulk_automatic_pending', 0) + 1
-            first, last = checkpoint.get('bulk_automatic_range', (position, position))
-            checkpoint['bulk_automatic_range'] = [min(first, position), max(last, position)]
+            prefix = 'bulk_automatic'
+        elif card.get('classification_automatic') and not card.get('classification_apply_state'):
+            prefix = 'bulk_classification'
+        else:
+            return
+        checkpoint[f'{prefix}_pending'] = checkpoint.get(f'{prefix}_pending', 0) + 1
+        first, last = checkpoint.get(f'{prefix}_range', (position, position))
+        checkpoint[f'{prefix}_range'] = [min(first, position), max(last, position)]
 
     def bulk_control(self, job_id):
         with self._connection() as connection:
@@ -1021,8 +1064,8 @@ class AIJobStore:
             cursor = json.loads(row['cursor_json'])
             if state == 'completed' and cursor.get('bulk_pause_requested'):
                 state, coverage, message = 'paused', 'partial', 'Paused by request.'
-            if state == 'completed' and cursor.get('bulk_automatic_pending'):
-                state, coverage, message = 'interrupted', 'partial', 'Verified matches still need to be applied.'
+            if state == 'completed' and (cursor.get('bulk_automatic_pending') or cursor.get('bulk_classification_pending')):
+                state, coverage, message = 'interrupted', 'partial', 'Some results still need to be applied.'
             connection.execute('UPDATE jobs SET state=?,coverage=?,message=?,output_json=?,revision=revision+1,updated=? WHERE id=?',
                                (state, coverage, message, _json(output) if output is not None else None, self.clock(), job_id))
         self._clear_progress(job_id)
@@ -1117,11 +1160,12 @@ class AIJobStore:
         finished = {row[0] for row in connection.execute(
             "SELECT identity FROM result_items WHERE job_id=? AND domain='iptv'", (job_id,))}
         remaining = [key for key in selection['source_keys'] if key not in finished]
-        if stale_failure and not remaining and not cursor.get('bulk_automatic_pending') and not _unfinished_search_recheck(cursor):
+        if stale_failure and not (remaining or cursor.get('bulk_automatic_pending') or
+                                  cursor.get('bulk_classification_pending') or _unfinished_search_recheck(cursor)):
             raise AIJobError('stale_or_unresumable_job')
         receipt_rows = {}
         if apply and apply['state'] in ('interrupted', 'stale'):
-            predicate = _BULK_REVIEW[_APPLY_VIEWS[apply['scope']]]
+            predicate = _bulk_apply_predicate(apply['scope'])
             receipt_rows = {row[0]: bool(row[1]) for row in connection.execute(f"""SELECT identity,
                 json_extract(payload,'$.bulk_automatic') FROM result_items
                 WHERE job_id=? AND domain='iptv' AND position<=? AND ({predicate})
@@ -1140,19 +1184,23 @@ class AIJobStore:
             cursor['bulk_apply'] = apply
 
         # A saved result belongs to its earlier catalogue. Only its receipt may cross the fence.
+        connection.execute(f"""UPDATE result_items SET payload=json_set(payload,'$.classification_apply_state','stale',
+            '$.classification_apply_reason','The provider catalog changed. Review this source again before applying.')
+            WHERE job_id=? AND domain='iptv' AND ({_AUTOMATIC_CATEGORY_PENDING})""", (job_id,))
         connection.execute(f"""UPDATE result_items SET payload=json_set(payload,'$.apply_state','stale',
             '$.apply_reason','The provider catalog changed. Review this source again before applying.',
             '$.apply_retryable',json('false')) WHERE job_id=? AND domain='iptv'
             AND (({_BULK_REVIEW['pending_matches']}) OR ({_BULK_REVIEW['retry_failed']})
-                 OR ({_BULK_REVIEW['classifications']}))""", (job_id,))
+                 OR ({_CLASSIFICATION_PENDING}))""", (job_id,))
         connection.execute(f"""UPDATE result_items SET payload=json_set(payload,'$.catalog_stale',json('true'))
             WHERE job_id=? AND domain='iptv' AND {_APPLY_STATE}<>'applied'
               AND coalesce(json_extract(payload,'$.catalog_stale'),0)=0""", (job_id,))
-        pending = cursor.pop('bulk_automatic_pending', 0)
-        cursor.pop('bulk_automatic_range', None)
-        if pending:
-            counts = cursor.setdefault('bulk_automatic_counts', dict.fromkeys(('applied', 'locked', 'skipped', 'failed'), 0))
-            counts['skipped'] += pending
+        for prefix in ('bulk_automatic', 'bulk_classification'):
+            pending = cursor.pop(f'{prefix}_pending', 0)
+            cursor.pop(f'{prefix}_range', None)
+            if pending:
+                counts = cursor.setdefault(f'{prefix}_counts', dict.fromkeys(('applied', 'locked', 'skipped', 'failed'), 0))
+                counts['skipped'] += pending
 
         counts = cursor.setdefault('bulk_counts', dict.fromkeys(BULK_OUTCOMES, 0))
         skipped = [key for key in remaining if key not in eligible]

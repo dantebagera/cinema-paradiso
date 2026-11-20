@@ -1,8 +1,19 @@
+from collections import Counter
 import json
 from pathlib import Path
 
 from services.tv_catalog_repository import released
 from services.media_file_facts import audio_languages
+
+
+TV_LIBRARY_CARD_FIELDS = (
+    'id', 'tmdb_id', 'media_type', 'title', 'first_air_date', 'year_range', 'season_count',
+    'episode_count', 'listed_episode_count', 'coverage_complete', 'available_count',
+    'completed_count', 'offline_percent', 'watched_percent', 'pending_review_count',
+    'primary_action', 'series_watched', 'watchlisted', 'poster_url', 'provider_poster_url',
+    'poster_override', 'backdrop_url', 'rating', 'votes', 'genres', 'status', 'status_label',
+    'original_language', 'original_language_name', 'origin_country', 'quality_label',
+)
 
 
 def year_range(metadata):
@@ -35,10 +46,10 @@ class TVReadModel:
         hydration = facts['hydration']
         listed = {int(season['season_number']): int(season.get('episode_count') or 0)
                   for season in series.get('seasons', []) if int(season['season_number']) > 0}
-        loaded = {number: sum(row['season_number'] == number for row in regular) for number in listed}
+        loaded = Counter(row['season_number'] for row in regular)
         complete = (hydration['status'] == 'complete' and bool(listed)
                     and all(loaded[number] == expected for number, expected in listed.items())
-                    and {row['season_number'] for row in regular}.issubset(set(listed))
+                    and loaded.keys() <= listed.keys()
                     and not any(row['reconciliation_required'] for row in rows))
         offline = sum(row['available'] for row in released_regular)
         watched = sum(bool(row['completed']) for row in released_regular)
@@ -182,8 +193,21 @@ class TVReadModel:
                 'total_pages': max(1, (total + page_size - 1) // page_size)}
 
     def detail(self, series_id, *, read_context=None):
+        return self._series_display(series_id, read_context=read_context, card=False)
+
+    def card(self, series_id, *, read_context, display=None):
+        row = self._series_display(series_id, read_context=read_context, card=True)
+        if display:
+            row = display(row)
+        return {key: row[key] for key in TV_LIBRARY_CARD_FIELDS if key in row}
+
+    def _series_display(self, series_id, *, read_context, card):
         arguments = {'read_context': read_context} if read_context is not None else {}
-        series = self.repository.series(series_id, **arguments)
+        if card:
+            series = self.repository.series(series_id, **arguments,
+                                            fields=(*TV_LIBRARY_CARD_FIELDS, 'genre_ids', 'seasons', 'last_air_date'))
+        else:
+            series = self.repository.series(series_id, **arguments)
         rows = (self.repository.library_episode_rows(series_id, read_context=read_context)
                 if read_context is not None else self.repository.episodes(series_id))
         coverage = self.coverage(series, rows, **arguments)
@@ -201,7 +225,6 @@ class TVReadModel:
         else:
             current = released_regular[0] if released_regular else None
             label = 'Start'
-        stream_target = current
         def target(row):
             return {'episode_id': row['id'], 'tmdb_id': series['tmdb_id'], 'season_number': row['season_number'], 'episode_number': row['episode_number'], 'title': row['title'], 'code': row['code'], 'released': row['released'] and not row['reconciliation_required']} if row else None
         qualities, languages = set(), set()
@@ -209,28 +232,34 @@ class TVReadModel:
             for version in row['versions']:
                 if version['available']:
                     qualities.add(version['facts'].get('quality_class') or 'Unknown')
-                    languages.update(audio_languages(version['facts']) or ['Unknown'])
+                    if not card:
+                        languages.update(audio_languages(version['facts']) or ['Unknown'])
         status = str(series.get('status') or '').lower()
         status = 'Continuing' if status in {'returning series', 'continuing', 'in production', 'planned'} else 'Ended' if status == 'ended' else 'Canceled' if status in {'canceled', 'cancelled'} else 'Limited Series' if status == 'limited series' else 'Status Unknown'
-        seasons = []
         listed = {s['season_number']: s for s in series.get('seasons', [])}
-        for number in sorted({row['season_number'] for row in rows} | set(listed)):
-            items = [row for row in rows if row['season_number'] == number]
-            seasons.append({'number': number, 'title': 'Specials' if number == 0 else f'Season {number}', 'episodes': listed.get(number, {}).get('episode_count', len(items)), 'available': sum(row['available'] for row in items), 'completed': sum(bool(row['completed']) for row in items)})
+        numbers = {row['season_number'] for row in rows} | set(listed)
         action_reason = ('Episode numbering needs review' if current and current['reconciliation_required'] else
                          'Next episode has not aired' if current and not current['released'] else
                          'Current episode is missing locally' if current and not current['available'] else
                          'Caught up' if played and coverage['coverage_complete'] and current is None else
                          'Next episode is unknown until metadata is complete' if played and current is None else '')
-        return {**series, 'media_type': 'tv', 'year_range': year_range(series), 'status_label': status,
-                'season_count': sum(s['number'] > 0 for s in seasons), 'has_specials': any(s['number'] == 0 for s in seasons),
-                **coverage, 'announced_count': coverage['future_count'],
-                'quality_label': next(iter(qualities)) if len(qualities) == 1 else 'Mixed quality' if qualities else '',
+        action = {'label': label, 'target': target(current),
+                  'playable': bool(current and current['released'] and current['available'] and not current['reconciliation_required']),
+                  'reason': action_reason, 'position_ms': int(current['position_ms'] or 0) if current and label == 'Resume' else 0}
+        shared = {'media_type': 'tv', 'year_range': year_range(series), 'status_label': status,
+                  'season_count': sum(number > 0 for number in numbers), **coverage, 'primary_action': action,
+                  'quality_label': next(iter(qualities)) if len(qualities) == 1 else 'Mixed quality' if qualities else ''}
+        if card:
+            return {**series, **shared}
+
+        seasons = []
+        for number in sorted(numbers):
+            items = [row for row in rows if row['season_number'] == number]
+            seasons.append({'number': number, 'title': 'Specials' if number == 0 else f'Season {number}', 'episodes': listed.get(number, {}).get('episode_count', len(items)), 'available': sum(row['available'] for row in items), 'completed': sum(bool(row['completed']) for row in items)})
+        return {**series, **shared, 'has_specials': 0 in numbers, 'announced_count': coverage['future_count'],
                 'language_label': next(iter(languages)) if len(languages) == 1 else 'Mixed languages' if languages else '',
                 'seasons': seasons, 'default_season': current['season_number'] if current else next((s['number'] for s in seasons if s['available']), next((s['number'] for s in reversed(seasons) if s['number'] > 0), 0)),
-                'primary_action': {'label': label, 'target': target(current), 'playable': bool(current and current['released'] and current['available'] and not current['reconciliation_required']), 'reason': action_reason,
-                                   'position_ms': int(current['position_ms'] or 0) if current and label == 'Resume' else 0},
-                'stream_target': target(stream_target), 'last_played': max((row['last_played'] or 0 for row in rows), default=0)}
+                'stream_target': target(current), 'last_played': max((row['last_played'] or 0 for row in rows), default=0)}
 
     def library(self, *, query='', page=1, page_size=24, status='', sort='title', availability='', genre='', year='', minimum_rating=0, progress='', quality='', language='', monitoring='', monitored_ids=None):
         # Legacy parameter adapter. TVSearch is the single catalog-query owner.

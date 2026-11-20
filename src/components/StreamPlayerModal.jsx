@@ -1,5 +1,5 @@
-import Button from './ui/Button.jsx';
-import { DialogHeader } from './ui/DialogShell.jsx';
+import Button, { ActionLink } from './ui/Button.jsx';
+import DialogShell, { DialogHeader } from './ui/DialogShell.jsx';
 import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Loader2, Play, X } from 'lucide-react';
 import { fetchJson } from '../api/client.js';
@@ -13,7 +13,7 @@ import IPTVSourceList from '../features/iptv/IPTVSourceList.jsx';
 import YouTubeMovieSource from './YouTubeMovieSource.jsx';
 import './streamPlayer.css';
 
-function WebStreamPlayer({ embedUrl, title }) {
+export function WebStreamPlayer({ embedUrl, title, sandboxed = false }) {
   const [visible, setVisible] = useState(true);
   const [slow, setSlow] = useState(false);
   useEffect(() => {
@@ -31,15 +31,30 @@ function WebStreamPlayer({ embedUrl, title }) {
         : 'The streaming page can take a moment to load.'}</small>
     </div>}
     <iframe key={embedUrl} title={`${title} stream`} src={embedUrl}
+      sandbox={sandboxed ? 'allow-scripts allow-presentation' : undefined}
       allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
       onLoad={() => setVisible(false)} allowFullScreen />
   </div>;
 }
 
-export default function StreamPlayerModal({ state, config = {}, onClose }) {
+export function StreamPlayerDialog({ title, label = 'Stream', kicker = 'Streaming', headerActions, onClose, children }) {
   const dialogRef = usePlayerDialog(onClose);
+  return <div className="modal-backdrop trailer-backdrop" role="presentation" onClick={onClose}>
+    <DialogShell ref={dialogRef} size="stream" className="trailer-dialog stream-dialog" role="dialog" aria-modal="true"
+      aria-label={`${label} ${title}`} onClick={event => event.stopPropagation()}>
+      <DialogHeader className="trailer-dialog-header">
+        <div><p className="screen-kicker">{kicker}</p><h2 dir="auto">{title}</h2></div>
+        {headerActions}
+        <Button size="icon" type="button" className="inspector-close" onClick={onClose} aria-label={`Close ${label.toLowerCase()}`}><X size={18} /></Button>
+      </DialogHeader>
+      {children}
+    </DialogShell>
+  </div>;
+}
+
+export default function StreamPlayerModal({ state, config = {}, onClose }) {
   const title = [state.title, state.year].filter(Boolean).join(' ');
-  const [embedUrl, setEmbedUrl] = useState(state.embedUrl || '');
+  const [web, setWeb] = useState(state.embedUrl ? { url: state.embedUrl, sandboxed: state.sandboxed } : null);
   const [youtube, setYoutube] = useState(false);
   const [versions, setVersions] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -47,7 +62,7 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
   const request = useRef(null);
   const session = useIPTVPlaybackSession();
   const availability = useIPTVMovieAvailability([state.movie?.tmdb_id],
-    Boolean(state.movie) && !embedUrl && !session.playback);
+    Boolean(state.movie) && !web && !session.playback);
   useEffect(() => () => request.current?.abort(), []);
   const webSources = config.enabled ? config.movie_sources || [] : [];
   const selectableWebSources = webSources.filter(source => canResolveMovieStreamTemplate(source.url_template, state.movie));
@@ -77,7 +92,10 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
         ids.imdb_id = data.imdb_id;
       }
       const url = buildStreamTemplateUrl(source.url_template, ids);
-      if (!controller.signal.aborted) { setVersions(null); setEmbedUrl(url); }
+      if (!controller.signal.aborted) {
+        setVersions(null);
+        setWeb({ url, mode: source.mode, sandboxed: source.sandboxed });
+      }
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message);
     } finally {
@@ -124,7 +142,7 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
 
   async function changeSource() {
     request.current?.abort();
-    setEmbedUrl('');
+    setWeb(null);
     setYoutube(false);
     setVersions(null);
     setBusy(false);
@@ -148,17 +166,14 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
     </button>;
   }
 
-  return <div className="modal-backdrop trailer-backdrop" role="presentation" onClick={onClose}>
-    <section ref={dialogRef} className="trailer-dialog stream-dialog" role="dialog" aria-modal="true"
-      aria-label={`Stream ${title}`} onClick={event => event.stopPropagation()}>
-      <DialogHeader className="trailer-dialog-header">
-        <div><p className="screen-kicker">Streaming</p><h2>{title}</h2></div>
-        {state.movie && (embedUrl || session.playback || versions || youtube) &&
-          <Button type="button"  onClick={changeSource}>Change source</Button>}
-        <Button size="icon" type="button" className="inspector-close" onClick={onClose} aria-label="Close stream"><X size={18} /></Button>
-      </DialogHeader>
+  const canChangeSource = state.movie && (web || session.playback || versions || youtube);
+  return <StreamPlayerDialog title={title} onClose={onClose}
+    headerActions={canChangeSource && <Button type="button" onClick={changeSource}>Change source</Button>}>
       {youtube ? <YouTubeMovieSource movie={state.movie} Player={WebStreamPlayer} />
-        : embedUrl ? <WebStreamPlayer embedUrl={embedUrl} title={title} />
+        : web?.mode === 'browser' ? <div className="stream-source-stage">
+          <ActionLink href={web.url} target="_blank" rel="noopener noreferrer">Open in browser</ActionLink>
+        </div>
+        : web ? <WebStreamPlayer embedUrl={web.url} title={title} sandboxed={web.sandboxed} />
         : session.playback ? <IPTVPlayer playback={session.playback} />
           : <div className="stream-source-stage">
             {(error || availability.error) && <div className="stream-source-error" role="alert">
@@ -189,6 +204,5 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
               <div className="stream-source-status"><span>No streaming source available</span>
                 <Button type="button"  onClick={retryAvailability}>Retry</Button></div>}
           </div>}
-    </section>
-  </div>;
+  </StreamPlayerDialog>;
 }

@@ -12,6 +12,10 @@
   justify-content: flex-end;
 }
 
+.iptv-movie-view-switch {
+  margin-right: auto;
+}
+
 .iptv-header-status,
 .iptv-header-status > span {
   display: flex;
@@ -1343,9 +1347,12 @@
 }
 
 .iptv-workspace .iptv-movie-toolbar {
+  min-width: 0;
+}
+
+.iptv-movie-toolbar .workspace-controls-filters {
   display: grid;
   gap: 8px;
-  margin-bottom: 14px;
 }
 
 .iptv-workspace .iptv-movie-toolbar-primary,
@@ -1353,10 +1360,7 @@
   display: flex;
   align-items: end;
   gap: 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: #111215;
-  padding: 10px 12px;
+  flex-wrap: wrap;
 }
 
 .iptv-workspace .iptv-movie-toolbar-primary > strong {
@@ -1365,12 +1369,16 @@
   color: var(--text-strong);
 }
 
-.iptv-workspace .iptv-movie-toolbar-primary > span {
-  align-self: center;
+.iptv-workspace .iptv-movie-toolbar-primary > .library-search {
+  flex: 1 1 200px;
+  min-width: 180px;
+}
+
+.iptv-workspace .iptv-movie-filter-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-left: auto;
-  color: var(--text-faint);
-  font-size: 0.72rem;
-  white-space: nowrap;
 }
 
 .iptv-workspace .iptv-movie-toolbar label:not(.library-search),
@@ -1387,7 +1395,6 @@
 
 .iptv-workspace .iptv-movie-filter-row {
   align-items: end;
-  overflow-x: auto;
 }
 
 .iptv-workspace .iptv-movie-filter-row label {
@@ -1791,8 +1798,6 @@
 .iptv-workspace .iptv-tmdb-link:focus-visible { border-color: #01b4e4; color: #fff; outline: none; box-shadow: 0 0 0 3px #01b4e424; }
 .iptv-workspace .iptv-match-results article.is-low-relevance { opacity: .72; }
 
-.iptv-workspace .iptv-movie-view-switch,
-.iptv-workspace .iptv-movie-category-row,
 .iptv-workspace .iptv-review-filters,
 .iptv-workspace .iptv-selection-toolbar,
 .iptv-workspace .iptv-bulk-actions {
@@ -1800,36 +1805,6 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.iptv-workspace .iptv-movie-view-switch button,
-.iptv-workspace .iptv-movie-category-row button {
-  min-height: 34px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-ui);
-  background: #111318;
-  color: var(--text-muted);
-  padding: 0 14px;
-  cursor: pointer;
-}
-
-.iptv-workspace .iptv-movie-view-switch button.is-active,
-.iptv-workspace .iptv-movie-category-row button.is-active {
-  border-color: #d4a84f99;
-  background: #d4a84f1f;
-  color: var(--projector-gold);
-}
-
-.iptv-workspace .iptv-movie-category-row {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-panel);
-  background: #111215;
-  padding: 9px 12px;
-}
-
-.iptv-workspace .iptv-movie-category-row small {
-  margin-left: 5px;
-  color: var(--text-faint);
 }
 
 .iptv-workspace .iptv-provider-view-note {
@@ -1938,7 +1913,7 @@
   overflow: auto;
 }
 
-.iptv-workspace .iptv-classification-proposals > label,
+.iptv-workspace .iptv-classification-proposals > :is(label, article),
 .iptv-workspace .iptv-match-proposals > article {
   border: 1px solid rgba(255,255,255,.09);
   border-radius: var(--radius-ui);
@@ -1946,13 +1921,13 @@
   padding: 11px 12px;
 }
 
-.iptv-workspace .iptv-classification-proposals > label {
+.iptv-workspace .iptv-classification-proposals > :is(label, article) {
   display: flex;
   align-items: flex-start;
   gap: 10px;
 }
 
-.iptv-workspace .iptv-classification-proposals > label > span {
+.iptv-workspace .iptv-classification-proposals > :is(label, article) > span {
   display: grid;
   gap: 3px;
 }

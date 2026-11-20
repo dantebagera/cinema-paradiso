@@ -9,7 +9,7 @@ import unicodedata
 import uuid
 from collections import OrderedDict
 
-from services.youtube_playlist import VIDEO_ID_PATTERN, YouTubePlaylistError
+from services.youtube_playlist import VIDEO_ID_PATTERN, YouTubePlaylistError, duration_seconds
 
 
 def arabic(value):
@@ -20,13 +20,6 @@ def normalized(value):
     text = ''.join(c for c in unicodedata.normalize('NFKD', html.unescape(str(value))).casefold()
                    if not unicodedata.combining(c) and c != '\u0640')
     return ' '.join(re.sub(r'[^\w\s]', ' ', text).replace('_', ' ').split())
-
-
-def duration_seconds(value):
-    match = re.fullmatch(r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?', str(value or ''))
-    if not match:
-        return 0
-    return sum(float(part or 0) * unit for part, unit in zip(match.groups(), (86400, 3600, 60, 1)))
 
 
 def movie_profile(raw, identity):

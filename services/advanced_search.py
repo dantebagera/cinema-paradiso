@@ -364,7 +364,8 @@ def query_json_schema(scope='discover', *, media_type='movie'):
             if kind == 'company':
                 fields['country'] = string(maxLength=2)
             value = obj(fields)
-        fields = {'type': string(enum=[kind]), 'values': array(value, minItems=1, maxItems=MAX_GROUP_VALUES)}
+        fields = {'type': string(enum=[kind]), 'values': array(value, minItems=1,
+            maxItems=MAX_GROUP_VALUES if kind in REPEATABLE_CRITERIA else 1)}
         if kind in REPEATABLE_CRITERIA:
             fields['join'] = string(enum=['or'] if kind in OR_ONLY_CRITERIA else ['and', 'or'])
         groups.append(obj(fields))

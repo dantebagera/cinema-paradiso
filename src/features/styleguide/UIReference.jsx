@@ -5,6 +5,7 @@ import Badge from '../../components/ui/Badge.jsx';
 import FormField, { Input, Select } from '../../components/ui/FormField.jsx';
 import DialogShell, { DialogActions } from '../../components/ui/DialogShell.jsx';
 import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
+import SettingsPanel from '../../components/ui/SettingsPanel.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import WorkspaceSelectionBar from '../../components/WorkspaceSelectionBar.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
@@ -40,6 +41,10 @@ export default function UIReference() {
       {['Movies', 'TV Shows'].map(label => <SectionTab key={label} type="button" active={tab === label}
         aria-pressed={tab === label} onClick={() => setTab(label)}>{label}</SectionTab>)}
     </SectionTabs>
+    <SectionTabs variant="inline" aria-label="Inline section choices">
+      <SectionTab type="button" active aria-pressed="true">Selected choice</SectionTab>
+      <SectionTab type="button" aria-pressed="false">Another choice</SectionTab>
+    </SectionTabs>
     <SearchField onClear={() => setQuery('')}><Search size={16} /><Input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search example" aria-label="Search example" /></SearchField>
     <FormField label="Quality"><Select aria-label="Example quality" defaultValue="any"><option value="any">Any quality</option><option value="1080">1080p</option></Select></FormField>
     <WorkspaceSelectionBar selectedCount={selected} allSelected={selected === 3} label="Select example results"
@@ -51,6 +56,9 @@ export default function UIReference() {
       actions={<Button type="button" onClick={() => setQuery('')}>Clear filters</Button>} />
     <Button type="button" onClick={() => setDialog(true)}>Open example dialog</Button>
     <span role="status">Example saves: {saved}</span>
+    <SettingsPanel icon={Search} title="Settings section" label="Shared panel" text="Collapse this section without losing an unsaved field value.">
+      <FormField label="Panel draft"><Input defaultValue="Unsaved example" /></FormField>
+    </SettingsPanel>
     {dialog && <div className="modal-backdrop" onClick={() => setDialog(false)}>
       <DialogShell as="form" role="dialog" aria-modal="true" aria-label="Example dialog" title="Edit example"
         onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); setSaved(saved + 1); setDialog(false); }}

@@ -1,29 +1,29 @@
-import Badge from '../../components/ui/Badge.jsx';
-import Button, { StreamButton } from '../../components/ui/Button.jsx';
+import Button from '../../components/ui/Button.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
 import {
-  AlertTriangle, ArrowRight, Bell, Download, Film, HardDrive, Link as LinkIcon, Loader2, MonitorPlay,
-  Play, RefreshCw, ScanSearch, Search, Sparkles, Trash2, Wand2, X
+  AlertTriangle, ArrowRight, Bell, Download, HardDrive, Link as LinkIcon, Loader2,
+  RefreshCw, ScanSearch, Sparkles, Trash2, X
 } from 'lucide-react';
 import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import homeHeaderArtUrl from '../../assets/home-film-projector.png';
 import HorizontalCardRail from '../../components/HorizontalCardRail.jsx';
 import HomeTrailersPanel from './HomeTrailersPanel.jsx';
 import SourceReviewDialog from '../../components/SourceReviewDialog.jsx';
+import ListEditorModal from '../../components/ListEditorModal.jsx';
 import Tooltip from '../../components/Tooltip.jsx';
 import SearchModeSelect from '../search/SearchModeSelect.jsx';
 import useDismissiblePopover from '../../hooks/useDismissiblePopover.js';
+import useMovieCollectionCache from '../../hooks/useMovieCollectionCache.js';
+import { CATALOG_GENERATION_CHANGED_EVENT } from '../../api/library.js';
 import { previewSourceReview } from '../../api/sourceReview.js';
+import { announceCurationChanged, fetchCurationJson } from '../../api/curation.js';
 import './home.css';
 import { movieDisplayTitle } from '../../utils/movieLanguage.js';
-import { MovieLanguageToggle, useTransientMovieLanguage } from '../../components/MovieLanguageToggle.jsx';
-import { OwnedFileDetailsButton, PosterEditButton, PosterStateControls } from '../../components/SharedMovieCards.jsx';
-import { ContinueMovieCard, UnifiedMovieCard, UpcomingMovieCard } from '../../components/movie-card/MovieCard.jsx';
-import { useMovieAwardCounts } from '../../components/MovieAwardsContext.jsx';
+import { DiscoverMovieCard } from '../../components/SharedMovieCards.jsx';
+import { ContinueMovieCard, UpcomingMovieCard } from '../../components/movie-card/MovieCard.jsx';
 import { cx, formatCount, movieKey, sortFollowedReleases } from '../../utils/appUtils.js';
-import { canonicalOwnedMovie, listsForDiscoverMovie, ownedMovieFor } from '../../discoverUtils.js';
-import { getCompactQualityLabel } from '../../utils/libraryUtils.js';
-import { formatReleaseDateLabel, formatVoteCount, isUnreleasedMovie } from '../../utils/moviePresentation.js';
+import { canonicalOwnedMovie, discoverMoviePayload, listsForDiscoverMovie, ownedMovieFor } from '../../discoverUtils.js';
+import { formatReleaseDateLabel, isUnreleasedMovie } from '../../utils/moviePresentation.js';
 
 export default memo(function HomeWorkspace(props) {
   const { stats, statsError, statsUpdatedAt, loading, movies, moviesFallback, upcomingMovies, upcomingError,
@@ -32,7 +32,8 @@ export default memo(function HomeWorkspace(props) {
     onSelectMovie, onOpenHomeTrailer, onRetryHomeTrailers, onLoadMoreHomeTrailers, onRetryStats, onRetryHomeMovies,
     onPlay, onStream, streamingAvailable, streamingLabel, onFindTorrent, onTrailer, onFollow, userLists,
     onToggleSystemList, onEditPoster, onOpenFileDetails, continueWatching = [], onResumeWatching,
-    onRestartWatching, onRemoveWatching, onViewWatchingCard, notify } = props;
+    onRestartWatching, onRemoveWatching, onViewWatchingCard, onOpenDiscoverPerson, onOpenDiscoverCollection, onOpenUserList, notify } = props;
+  const [listEditorTarget, setListEditorTarget] = useState(null);
   const [sourceReview, setSourceReview] = useState(null);
   const sourceRequest = useRef(0);
   const downloadTrigger = useRef(null);
@@ -43,6 +44,15 @@ export default memo(function HomeWorkspace(props) {
   const restoreGeneration = useRef(0);
   const selectedKey = selectedMovie ? movieKey(selectedMovie) : '';
   const selectedFollowedMovie = followed.find(item => movieKey(item) === selectedKey) || null;
+  const { getView: getCollectionView, load: loadCollection, clear: clearCollections } = useMovieCollectionCache();
+  const collectionView = getCollectionView(selectedDetails);
+  useEffect(() => {
+    if (selectedMovie && collectionView.status === 'idle') loadCollection(selectedDetails);
+  }, [selectedMovie, selectedDetails, collectionView.status, loadCollection]);
+  useEffect(() => {
+    window.addEventListener(CATALOG_GENERATION_CHANGED_EVENT, clearCollections);
+    return () => window.removeEventListener(CATALOG_GENERATION_CHANGED_EVENT, clearCollections);
+  }, [clearCollections]);
   const closeSourceReview = useCallback(() => {
     const request = ++sourceRequest.current;
     setSourceReview(null);
@@ -91,6 +101,20 @@ export default memo(function HomeWorkspace(props) {
       origin.current = null;
     }));
   }
+  async function updateList(url, method, payload) {
+    const result = await fetchCurationJson(url, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    announceCurationChanged();
+    return result;
+  }
+  async function removeFromList(listId, movie) {
+    try {
+      await updateList(`/api/user/lists/${encodeURIComponent(listId)}/movies`, 'DELETE', { movie });
+    } catch (error) {
+      notify(error.message, 'error');
+    }
+  }
   useEffect(() => {
     if (!selectedKey || gridRef.current?.closest('.workspace-panel')?.hidden) return;
     const frame = requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: 'nearest', behavior: 'instant' }));
@@ -98,13 +122,27 @@ export default memo(function HomeWorkspace(props) {
   }, [selectedKey, detailSection]);
   function detailsFor(section) {
     if (!selectedMovie || detailSection !== section) return null;
+    const itemLists = listsForDiscoverMovie(selectedMovie, userLists, selectedOwnership);
+    const payload = discoverMoviePayload(selectedMovie, selectedOwnership);
     return <div className="home-inline-details" ref={detailRef}>
-      <div className="home-details-heading"><span>Movie details</span><button onClick={closeDetails} aria-label="Close movie details"><X size={17} />Close</button></div>
-      <MovieInspector movie={selectedMovie} owned={selectedOwnership} details={selectedDetails} followedMovie={selectedFollowedMovie}
-        watched={listsForDiscoverMovie(selectedMovie, userLists, selectedOwnership).some(list => list.system_type === 'watched')}
-        watchlisted={listsForDiscoverMovie(selectedMovie, userLists, selectedOwnership).some(list => list.system_type === 'watchlist')}
-        onClose={closeDetails} onPlay={onPlay} onStream={onStream} streamingAvailable={streamingAvailable} streamingLabel={streamingLabel}
-        onFindTorrent={onFindTorrent} onTrailer={onTrailer} onFollow={onFollow}
+      <div className="home-details-heading"><span>Movie details</span><Button type="button" size="compact" onClick={closeDetails} aria-label="Close movie details"><X size={17} />Close</Button></div>
+      <DiscoverMovieCard key={selectedKey} movie={selectedMovie} owned={selectedOwnership}
+        details={selectedDetails || { loading: true }} expanded showRelatedMovies={false}
+        followed={Boolean(selectedFollowedMovie)} releaseAvailable={selectedFollowedMovie?.status === 'available'} streamOwned
+        itemLists={itemLists}
+        collection={collectionView.data} collectionStatus={collectionView.status} collectionError={collectionView.error}
+        onCollectionRetry={() => loadCollection(selectedDetails, { force: true })}
+        onEditLists={() => setListEditorTarget(payload)}
+        onRemoveFromList={listId => removeFromList(listId, payload)}
+        onListBrowse={list => onOpenUserList(selectedMovie, list)}
+        onPersonBrowse={(role, person) => onOpenDiscoverPerson(selectedMovie, role, person)}
+        onPersonDiscover={(role, person) => onOpenDiscoverPerson(selectedMovie, role, person, { fullFilmography: true })}
+        onPersonAwardDiscover={(role, person, award) => onOpenDiscoverPerson(selectedMovie, role, person, { award })}
+        onCollectionBrowse={collection => onOpenDiscoverCollection(selectedMovie, collection)}
+        watched={itemLists.some(list => list.system_type === 'watched')}
+        watchlisted={itemLists.some(list => list.system_type === 'watchlist')}
+        onToggleDetails={closeDetails} onPlay={onPlay} onStream={onStream} streamingAvailable={streamingAvailable} streamingLabel={streamingLabel}
+        onFindTorrent={onFindTorrent} onTrailer={movie => onTrailer(movie, selectedDetails?.trailer_url || '')} onFollow={onFollow}
         onToggleWatched={selectedOwnership ? () => onToggleSystemList('watched', selectedMovie, selectedOwnership) : undefined}
         onToggleWatchlist={() => onToggleSystemList('watchlist', selectedMovie, selectedOwnership)}
         onEditPoster={selectedOwnership ? () => onEditPoster(selectedOwnership, selectedMovie) : undefined} onOpenFileDetails={onOpenFileDetails} />
@@ -138,6 +176,10 @@ export default memo(function HomeWorkspace(props) {
     <ComingSoonPanel movies={upcomingMovies} loading={loading.upcoming} error={upcomingError} selectedMovie={selectedMovie} onSelectMovie={movie => selectMovie(movie, 'upcoming')} onViewAll={() => onOpenDiscoverList('upcoming')} onRetry={onRetryHomeMovies}>{detailsFor('upcoming')}</ComingSoonPanel>
     </div>
     {sourceReview && <SourceReviewDialog state={sourceReview} setState={setSourceReview} onClose={closeSourceReview} notify={notify} />}
+    {listEditorTarget && <ListEditorModal item={listEditorTarget} items={[]} lists={userLists}
+      onClose={() => setListEditorTarget(null)}
+      onCreate={name => updateList('/api/user/lists', 'POST', { name })}
+      onAdd={(listId, movie) => updateList(`/api/user/lists/${encodeURIComponent(listId)}/movies`, 'POST', { movie })} />}
   </div>;
 });
 
@@ -262,80 +304,4 @@ function ReleasePanel({ followed, checking, onScan, onSelectMovie, onDownload, d
       </div>
     </section>
   );
-}
-
-function MovieInspector({
-  movie, owned, details, followedMovie, watched, watchlisted,
-  onClose, onPlay, onStream, streamingAvailable, streamingLabel, onFindTorrent, onFollow,
-  onTrailer, onToggleWatched, onToggleWatchlist, onEditPoster, onOpenFileDetails
-}) {
-  const baseDisplayMovie = canonicalOwnedMovie(movie, owned);
-  const ownedItem = owned?.canonical_card || owned?.library_item || {};
-  const ownedCanonical = ownedItem.canonical_metadata || {};
-  const baseDisplayDetails = ownedCanonical.accepted ? {
-    ...(details || {}),
-    ...ownedCanonical,
-    loading: details?.loading,
-    error: details?.error,
-    trailer_url: details?.trailer_url || ownedCanonical.trailer_url || ''
-  } : details;
-  const { displayMovie, displayDetails, toggleProps } = useTransientMovieLanguage({ movie: baseDisplayMovie, details: baseDisplayDetails, expanded: true });
-  const lowQuality = Boolean(owned?.maintenance_upgrade_candidate);
-  const unreleased = !owned && isUnreleasedMovie(displayMovie);
-  const releaseAvailable = followedMovie?.status === 'available';
-  const sourceActionsAllowed = releaseAvailable || !unreleased;
-  const releaseDateLabel = unreleased ? formatReleaseDateLabel(displayMovie.release_date) : '';
-  const cast = displayDetails?.cast || displayMovie.cast || [];
-  const trailerUrl = displayDetails?.trailer_url || '';
-
-  const awardCounts = useMovieAwardCounts(displayMovie, { enabled: true });
-  return <UnifiedMovieCard ratingsIdentity={displayMovie} className="home-detail-card movie-awards-consumer" expanded onToggle={onClose} title={displayMovie.title} year={displayMovie.year}
-    posterUrl={displayMovie.poster_url} backdropUrl={displayDetails?.backdrop_url || displayMovie.backdrop_url}
-    awardCounts={awardCounts} rating={displayMovie.tmdb_rating} voteCount={formatVoteCount(displayMovie.tmdb_vote_count)} chips={displayMovie.genres || []}
-    mutedChips={[displayMovie.language, displayMovie.country_flag || displayMovie.country, owned ? getCompactQualityLabel(ownedItem) : '']}
-    statusLabel={owned ? (lowQuality ? 'Upgrade candidate' : 'In library') : unreleased ? 'Unreleased' : 'Not in library'}
-    ownedBadge={Boolean(owned)} following={Boolean(followedMovie)}
-    cornerControls={<><PosterStateControls title={displayMovie.title} watched={watched} watchlisted={watchlisted} onToggleWatched={owned ? onToggleWatched : undefined} onToggleWatchlist={onToggleWatchlist} /><PosterEditButton title={displayMovie.title} onEdit={owned ? onEditPoster : undefined} /></>}
-    metadataActions={<>
-        <MovieLanguageToggle {...toggleProps} />
-        {owned ? (
-          <>
-            <Button variant="play" type="button"  onClick={() => onPlay(owned.path)}>
-              <Play size={15} /> Play from HDD
-            </Button>
-            <OwnedFileDetailsButton owned={ownedItem} onOpenFileDetails={onOpenFileDetails} />
-            {lowQuality && (
-              <Button type="button"  onClick={() => onFindTorrent(baseDisplayMovie, true)}>
-                <Wand2 size={15} /> Find upgrade
-              </Button>
-            )}
-          </>
-        ) : (
-          <>
-            {sourceActionsAllowed && (
-              <Button variant="primary" type="button"  onClick={() => onFindTorrent(baseDisplayMovie)}>
-                <Search size={15} /> Find torrent
-              </Button>
-            )}
-            <Button type="button"  onClick={() => onFollow(baseDisplayMovie)}>
-              <Bell size={15} /> {followedMovie ? 'Following' : 'Follow release'}
-            </Button>
-          </>
-        )}
-        {sourceActionsAllowed && streamingAvailable && (
-          <StreamButton type="button"  onClick={() => onStream(baseDisplayMovie)}>
-             {streamingLabel}
-          </StreamButton>
-        )}
-        {displayDetails && (
-          <Button type="button"  onClick={() => onTrailer(baseDisplayMovie, trailerUrl)}>
-            <Film size={15} /> Play trailer
-          </Button>
-        )}
-    </>}
-    expandedBody={<div className="home-detail-body">
-      {releaseDateLabel && <p>Releases {releaseDateLabel}</p>}
-      <p className="plot-text">{displayDetails?.summary || displayDetails?.plot || displayMovie.summary || displayMovie.plot || 'No plot summary is available yet.'}</p>
-      <div className="cast-strip"><span className="mini-label">Top cast</span>{displayDetails?.error ? <small role="status">Details could not be refreshed: {displayDetails.error}</small> : !displayDetails ? <small>Loading cast…</small> : cast.length ? cast.slice(0, 5).map(person => <Badge size="compact" muted className="cast-chip" key={person.id || person.name}>{person.name}</Badge>) : <small>No cast data found.</small>}</div>
-    </div>} />;
 }

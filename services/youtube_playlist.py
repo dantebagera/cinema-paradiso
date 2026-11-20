@@ -1,5 +1,6 @@
 import base64
 import copy
+import html
 import json
 import re
 import threading
@@ -19,6 +20,13 @@ YOUTUBE_API_ROOT = "https://www.googleapis.com/youtube/v3"
 
 class YouTubePlaylistError(RuntimeError):
     pass
+
+
+def duration_seconds(value):
+    match = re.fullmatch(r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?', str(value or ''))
+    if not match:
+        return 0
+    return sum(float(part or 0) * unit for part, unit in zip(match.groups(), (86400, 3600, 60, 1)))
 
 
 def normalize_region_code(value, default="EG"):
@@ -179,7 +187,7 @@ def merge_balanced_trailers(groups):
 
 
 class YouTubeService:
-    """Authoritative owner for channel playlists and on-demand trailer search."""
+    """Authoritative owner for YouTube HTTP, playlists and embeddable video search."""
 
     def __init__(
         self,
@@ -404,6 +412,55 @@ class YouTubeService:
             score += 20
         return score
 
+    def _search_embeddable_video_page(self, query, limit, page_token=""):
+        params = {
+            "part": "snippet",
+            "q": query,
+            "type": "video",
+            "videoEmbeddable": "true",
+            "videoSyndicated": "true",
+            "maxResults": limit,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        data = self._request_json("search", params)
+        snippets = {}
+        for raw in data.get("items", []) or []:
+            video_id = str((raw.get("id") or {}).get("videoId") or "").strip()
+            if VIDEO_ID_PATTERN.fullmatch(video_id) and video_id not in snippets:
+                snippets[video_id] = raw.get("snippet") or {}
+        next_page_token = str(data.get("nextPageToken") or "")
+        if not snippets:
+            return [], next_page_token
+        details = self._request_json("videos", {
+            "part": "snippet,contentDetails,status",
+            "id": ",".join(snippets),
+        })
+        playable = {str(item.get("id") or "").strip(): item for item in details.get("items", []) or []
+                    if self._is_region_embeddable(item)}
+        return [(video_id, snippet, playable[video_id]) for video_id, snippet in snippets.items()
+                if video_id in playable], next_page_token
+
+    def search_reviews(self, title, year="", page_token=""):
+        if not self.api_key:
+            raise YouTubePlaylistError("Configure a YouTube API key in Settings to search for reviews")
+        query = " ".join(filter(None, (title, year, "movie review")))
+        videos, next_page_token = self._search_embeddable_video_page(query, 15, page_token)
+        candidates = []
+        for video_id, search_snippet, video in videos:
+            snippet = video.get("snippet") or search_snippet
+            video_title = html.unescape(str(snippet.get("title") or "")).strip()
+            if not video_title or snippet.get("liveBroadcastContent") in ("live", "upcoming"):
+                continue
+            candidates.append({
+                "video_id": video_id,
+                "title": video_title,
+                "channel_title": html.unescape(str(snippet.get("channelTitle") or "")).strip(),
+                "duration_seconds": duration_seconds((video.get("contentDetails") or {}).get("duration")),
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+            })
+        return {"candidates": candidates, "next_page_token": next_page_token}
+
     def search_trailers(self, title, year=""):
         title = str(title or "").strip()
         year = str(year or "").strip()[:4]
@@ -417,20 +474,12 @@ class YouTubeService:
             cached = self._search_cache.get(search_key)
             if cached and now - cached[0] < self.cache_ttl_seconds:
                 return copy.deepcopy(cached[1])
-        data = self._request_json("search", {
-            "part": "snippet",
-            "q": " ".join(part for part in (title, year, "official trailer") if part),
-            "type": "video",
-            "videoEmbeddable": "true",
-            "videoSyndicated": "true",
-            "maxResults": 5,
-        })
+        query = " ".join(filter(None, (title, year, "official trailer")))
+        videos, _ = self._search_embeddable_video_page(query, 5)
         candidates = []
-        for raw in data.get("items", []) or []:
-            video_id = str((raw.get("id") or {}).get("videoId") or "").strip()
-            snippet = raw.get("snippet") or {}
+        for video_id, snippet, _ in videos:
             video_title = str(snippet.get("title") or "").strip()
-            if not VIDEO_ID_PATTERN.fullmatch(video_id) or not video_title:
+            if not video_title:
                 continue
             candidates.append({
                 "video_id": video_id,
@@ -441,22 +490,6 @@ class YouTubeService:
                 "url": f"https://www.youtube.com/watch?v={video_id}",
                 "score": self._search_score(title, year, video_title),
             })
-        if candidates:
-            details = self._request_json("videos", {
-                "part": "contentDetails,status",
-                "id": ",".join(candidate["video_id"] for candidate in candidates),
-                "maxResults": len(candidates),
-            })
-            details_by_video_id = {
-                str(item.get("id") or "").strip(): item
-                for item in details.get("items", []) or []
-                if str(item.get("id") or "").strip()
-            }
-            candidates = [
-                candidate
-                for candidate in candidates
-                if self._is_region_embeddable(details_by_video_id.get(candidate["video_id"]))
-            ]
         candidates.sort(key=lambda item: (item["score"], item["published_at"]), reverse=True)
         confident = bool(candidates and candidates[0]["score"] >= 70 and (len(candidates) == 1 or candidates[0]["score"] - candidates[1]["score"] >= 15))
         result = {

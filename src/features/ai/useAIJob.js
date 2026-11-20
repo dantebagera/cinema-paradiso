@@ -15,6 +15,7 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, rec
   const [busy, setBusy] = useState(false);
   const [page, setPage] = useState(1);
   const [reviewView, setReviewView] = useState('pending_matches');
+  const [reviewReason, setReviewReason] = useState('');
   const [status, setStatus] = useState({ state: 'loading', lastAt: null });
   const [refresh, setRefresh] = useState(0);
   const generation = useRef(0);
@@ -34,6 +35,7 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, rec
     uncertainAction.current = null;
     setJob(null); setError(''); setPage(1); setBusy(false);
     setReviewView('pending_matches');
+    setReviewReason('');
     setStatus({ state: account && enabled ? 'loading' : 'idle', lastAt: null });
     if (!account || !enabled || recoverStatus) return () => { generation.current += 1; };
     let lookup;
@@ -73,6 +75,7 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, rec
     const stamp = generation.current;
     const jobId = scopedJob?.id;
     const query = new URLSearchParams({ page, review_view: reviewView });
+    if (reviewView === 'needs_attention' && reviewReason) query.set('review_reason', reviewReason);
     const endpoint = jobId ? `/api/ai/jobs/${encodeURIComponent(jobId)}` : latestEndpoint;
     let closed = false;
     let timer;
@@ -120,13 +123,13 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, rec
     }
     poll();
     return () => { closed = true; controller?.abort(); window.clearTimeout(timer); };
-  }, [recoverStatus, account, enabled, latestEndpoint, scopedJob?.id, page, reviewView, refresh, remember]);
+  }, [recoverStatus, account, enabled, latestEndpoint, scopedJob?.id, page, reviewView, reviewReason, refresh, remember]);
 
   const start = useCallback(async (endpoint, body, { followUp = true } = {}) => {
     const previous = current.current;
     const stamp = ++generation.current;
     uncertainAction.current = null;
-    setBusy(true); setError(''); setPage(1);
+    setBusy(true); setError(''); setPage(1); setReviewReason('');
     if (!recoverStatus) setJob(null);
     try {
       const next = await aiJson(endpoint, { ...body, request_key: requestKey(),
@@ -215,5 +218,5 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, rec
   }
   async function attach(id) { remember(await fetchJson(`/api/ai/jobs/${encodeURIComponent(id)}`)); }
   return { job: recoverStatus ? scopedJob : job, error, busy, start, cancel, pause, continueJob, newSession,
-    reload, attach, setPage, page, status, reviewView, setReviewView, mutate, clearError };
+    reload, attach, setPage, page, status, reviewView, setReviewView, reviewReason, setReviewReason, mutate, clearError };
 }

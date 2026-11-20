@@ -94,7 +94,7 @@ export function TVSeasonSelection({ series, seriesId, tmdbId, onReview, onClose 
   </DialogShell>;
 }
 
-export function TVMonitoringControls({ seriesId, series, season, notify }) {
+export function TVMonitoringControls({ seriesId, series, season, notify, onEpisodesAcquired }) {
   const [sourceReview, setSourceReview] = useState(null);
   useEffect(() => setSourceReview(null), [seriesId]);
   const [scope, setScope] = useState('series');
@@ -113,6 +113,7 @@ export function TVMonitoringControls({ seriesId, series, season, notify }) {
   const [cancelPreview, setCancelPreview] = useState(null);
   const [cancelMode, setCancelMode] = useState('keep');
   const previewRequest = useRef(null);
+  const acquiredByTask = useRef(new Map());
   useEffect(() => {
     let controller, sequence = 0;
     async function refresh() {
@@ -123,12 +124,23 @@ export function TVMonitoringControls({ seriesId, series, season, notify }) {
           fetchJson(`/api/tv/tasks?series_id=${seriesId}`, {signal:controller.signal}),
           fetchJson(`/api/tv/tasks?series_id=${seriesId}&history=true`, {signal:controller.signal}),
         ]);
-        if (current === sequence && !controller.signal.aborted) { setProfiles(catalog.profiles); setTasks(active.items); setHistory(past.items); }
+        if (current !== sequence || controller.signal.aborted) return;
+        setProfiles(catalog.profiles);
+        setTasks(active.items);
+        setHistory(past.items);
+        let episodesAcquired = false;
+        for (const task of [...active.items, ...past.items]) {
+          const acquired = task.counts?.acquired ?? 0;
+          if (task.kind !== 'follow' || acquired <= (acquiredByTask.current.get(task.id) ?? 0)) continue;
+          acquiredByTask.current.set(task.id, acquired);
+          episodesAcquired = true;
+        }
+        if (episodesAcquired) onEpisodesAcquired();
       } catch (cause) { if (cause.name !== 'AbortError' && current === sequence) setError(cause.message); }
     }
     refresh(); const timer = setInterval(refresh, 15000);
     return () => { ++sequence; clearInterval(timer); controller?.abort(); };
-  }, [seriesId, revision]);
+  }, [seriesId, revision, onEpisodesAcquired]);
   useEffect(() => { if (scope !== 'episodes') return undefined; const controller = new AbortController(); fetchJson(`/api/tv/series/${seriesId}/selection`, {signal:controller.signal}).then((data) => setEpisodeChoices(data.items)).catch((cause) => { if (cause.name !== 'AbortError') setError(cause.message); }); return () => controller.abort(); }, [scope, seriesId]);
   useEffect(() => { previewRequest.current?.abort(); setPreview(null); return () => previewRequest.current?.abort(); }, [scope, action, profile, season, selected]);
   const effectiveAction = scope === 'episodes' ? 'selected' : action;

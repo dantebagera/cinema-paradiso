@@ -2,6 +2,7 @@ import Badge from './ui/Badge.jsx';
 import DialogShell, { DialogHeader } from './ui/DialogShell.jsx';
 import Button, { StreamButton } from './ui/Button.jsx';
 import IPTVAvailabilityBadge from './IPTVAvailabilityBadge.jsx';
+import MovieReviewsDialog from './MovieReviewsDialog.jsx';
 import {
   AlertTriangle, Bell, Bookmark, BookOpen, Check, Clapperboard, ExternalLink, Film, Loader2,
   FileText, MonitorPlay, Pencil, Play, RefreshCcw, Search, Sparkles, Trash2, Wand2, X
@@ -17,7 +18,7 @@ import {
   getCompactQualityLabel, getLocaleTag, getMovieIdentity, getRolePeople
 } from '../utils/libraryUtils.js';
 import {
-  formatReleaseDateLabel, formatVoteCount, isUnreleasedMovie
+  formatReleaseDateLabel, formatVoteCount, isUnreleasedMovie, movieReleaseFacts
 } from '../utils/moviePresentation.js';
 import { canonicalOwnedMovie } from '../discoverUtils.js';
 import RelatedMovieRail from './RelatedMovieRail.jsx';
@@ -57,6 +58,22 @@ function MoviePlayButton({ pending, onPlay }) {
       {pending ? 'Opening player…' : 'Play'}
     </Button>
   );
+}
+
+export function MovieReviewsButton({ movie }) {
+  const [selection, setSelection] = useState(null);
+  const title = movie.title?.trim();
+  if (!title) return null;
+  function openReviews() {
+    const year = String(movie.year || '').trim();
+    setSelection({ title, year: /^[0-9]{4}$/.test(year) ? year : '' });
+  }
+  return <>
+    <Button type="button" icon={Film} onClick={openReviews}>
+      Movie Reviews
+    </Button>
+    {selection && createPortal(<MovieReviewsDialog {...selection} onClose={() => setSelection(null)} />, document.body)}
+  </>;
 }
 
 export function MoviePlotDetailsButton({ movie }) {
@@ -153,6 +170,9 @@ export function DiscoverMovieCard({
   reason,
   owned,
   followed,
+  releaseAvailable = false,
+  streamOwned = false,
+  showRelatedMovies = true,
   expanded,
   details,
   collection,
@@ -206,6 +226,7 @@ export function DiscoverMovieCard({
     : (collection?.id ? collection : displayMovie.collection || {});
   const lowQuality = Boolean(owned?.maintenance_upgrade_candidate);
   const unreleased = !owned && isUnreleasedMovie(displayMovie);
+  const sourceActionsAllowed = releaseAvailable || !unreleased;
   const ownedPath = owned?.path || '';
   const playAction = usePendingPlay(onPlay, ownedPath);
   return (
@@ -258,12 +279,12 @@ export function DiscoverMovieCard({
             onToggleWatchlist={onToggleWatchlist}
           />
           <PosterEditButton title={displayMovie.title} onEdit={owned ? onEditPoster : undefined} />
-          <SelectionCheckbox
+          {onSelect && <SelectionCheckbox
             className="discover-selection-checkbox"
             checked={Boolean(selected)}
             onChange={onSelect}
             label={`Select ${displayMovie.title}`}
-          />
+          />}
         </>
       )}
       expandedBody={expanded ? (
@@ -290,6 +311,7 @@ export function DiscoverMovieCard({
           onPersonBrowse={onPersonBrowse}
           onPersonDiscover={onPersonDiscover}
           onPersonAwardDiscover={onPersonAwardDiscover}
+          showRelatedMovies={showRelatedMovies}
         />
       ) : null}
     >
@@ -313,21 +335,22 @@ export function DiscoverMovieCard({
               </>
             ) : (
               <>
-                {!unreleased && (
+                {sourceActionsAllowed && (
                   <Button variant="primary" type="button"  onClick={() => onFindTorrent(movie)}>
                     <Search size={15} /> Find sources
                   </Button>
                 )}
-                {!unreleased && streamingAvailable && (
-                  <StreamButton type="button"  onClick={() => onStream(movie)}>
-                     {streamingLabel}
-                  </StreamButton>
-                )}
               </>
+            )}
+            {sourceActionsAllowed && streamingAvailable && (!owned || streamOwned) && (
+              <StreamButton type="button" onClick={() => onStream(baseDisplayMovie)}>
+                {streamingLabel}
+              </StreamButton>
             )}
             <Button type="button"  onClick={() => onTrailer(baseDisplayMovie)}>
               <Film size={15} /> Trailer
             </Button>
+            <MovieReviewsButton movie={displayMovie} />
             <MoviePlotDetailsButton movie={displayMovie} />
             {!owned && (
               <Button type="button"  onClick={() => onFollow(movie)}>
@@ -345,17 +368,44 @@ export function DiscoverMovieCard({
 export function MovieExpandedFacts({ movie, details }) {
   const releaseDate = movie?.release_date || details?.release_date || '';
   const releaseDateLabel = isUnreleasedMovie({ release_date: releaseDate }) ? formatReleaseDateLabel(releaseDate) : '';
+  const release = movieReleaseFacts(releaseDate, details?.release_schedule);
+  const digitalDateLabel = formatReleaseDateLabel(release.digitalDate);
+  const showDigitalRow = release.digitalState && !(releaseDateLabel && release.sameDay);
   const writers = (details?.writers || movie?.writers || []).filter((writer) => writer?.name);
   const visibleWriters = writers.slice(0, 2);
   const remainingWriters = Math.max(0, writers.length - visibleWriters.length);
 
-  if (!details?.tagline && !details?.runtime && !releaseDateLabel && !writers.length) return null;
+  if (!details?.tagline && !details?.runtime && !releaseDateLabel && !showDigitalRow && !writers.length) return null;
 
   return (
     <div className="movie-expanded-facts">
-      {releaseDateLabel || details?.tagline ? (
+      {releaseDateLabel || showDigitalRow || details?.tagline ? (
         <div className="movie-expanded-primary-facts">
-          {releaseDateLabel && <div><span>Release date</span><strong>Releases {releaseDateLabel}</strong></div>}
+          {releaseDateLabel && (
+            <div>
+              <span>Release date</span>
+              <strong className="movie-expanded-release-value">
+                <span className="movie-expanded-release-copy">
+                  Releases <time dateTime={releaseDate} className={release.sameDay ? 'movie-release-upcoming' : undefined}>{releaseDateLabel}</time>
+                </span>
+                {release.cinema && <Badge size="compact" muted>Cinema</Badge>}
+                {release.sameDay && <Badge size="compact" muted>Digital</Badge>}
+              </strong>
+            </div>
+          )}
+          {showDigitalRow && (
+            <div>
+              <span>Digital release</span>
+              <strong>
+                {release.digitalState === 'pending' ? 'No date listed yet' : (
+                  <>
+                    {release.digitalState === 'released' ? 'Released ' : 'Releases '}
+                    <time dateTime={release.digitalDate} className={`movie-release-${release.digitalState}`}>{digitalDateLabel}</time>
+                  </>
+                )}
+              </strong>
+            </div>
+          )}
           {details?.tagline && <div><span>Tagline</span><strong dir="auto">{details.tagline}</strong></div>}
         </div>
       ) : null}
@@ -528,7 +578,8 @@ export function MovieExpandedDetails({
   cast,
   onPersonBrowse,
   onPersonDiscover,
-  onPersonAwardDiscover
+  onPersonAwardDiscover,
+  showRelatedMovies = true
 }) {
   const { personBio, openPersonBio, closePersonBio } = usePersonBiography();
   const loading = details?.loading;
@@ -585,10 +636,10 @@ export function MovieExpandedDetails({
         </section>
       )}
       </div>
-      <RelatedMovieRail
+      {showRelatedMovies && <RelatedMovieRail
         key={movie?.tmdb_id || details?.tmdb_id || 'unmatched'}
         movie={{ ...(movie || {}), tmdb_id: movie?.tmdb_id || details?.tmdb_id || '' }}
-      />
+      />}
       {personBio && (
         <PersonBioModal
           state={personBio}
@@ -778,6 +829,7 @@ export function LibraryMovieCard({
             <Button type="button"  onClick={onTrailer}>
               <Film size={15} /> Trailer
             </Button>
+            <MovieReviewsButton movie={displayMovie} />
             <MoviePlotDetailsButton movie={displayMovie} />
             <Button type="button"  onClick={onCorrectMetadata}>
               <Pencil size={15} /> Correct metadata

@@ -3,7 +3,10 @@ from functools import wraps
 import threading
 from urllib.parse import urlsplit
 from flask import jsonify, request
-from services.ai_jobs import BULK_OUTCOMES, bulk_catalog_generation, bulk_extra_calls, bulk_failed_after_sync, supports_bulk_catalog_resume
+from services.ai_jobs import (
+    AIJobError, AUTOMATIC_CATEGORY_SCOPE, BULK_OUTCOMES, bulk_catalog_generation, bulk_extra_calls,
+    bulk_failed_after_sync, supports_bulk_catalog_resume,
+)
 from services.ai_provider import AIProviderError
 from services.iptv_movie_store import IPTVSelectionError
 
@@ -88,6 +91,8 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
                    'cursor': request.args.get('cursor')}
         if request.args.get('review_view') is not None:
             options['review_view'] = request.args['review_view']
+        if request.args.get('review_reason'):
+            options['review_reason'] = request.args['review_reason']
         return options
 
     def present_job(operation):
@@ -111,6 +116,7 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
                      'resume_after_sync': bulk_failed_after_sync(operation),
                      'catalog_resume_supported': supports_bulk_catalog_resume(operation['request']),
                      'automatic': bool(operation['request'].get('bulk_auto_apply')),
+                     'automatic_classification': bool(operation['request'].get('bulk_auto_classify')),
                      'recovery_enabled': bool(operation['request'].get('bulk_recovery_protocol_hash')),
                      'phase': work.get('phase'),
                      'local_checked': work.get('offset', 0),
@@ -121,9 +127,11 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
                      'recovery': {key: recovery.get(key, 0) for key in ('admitted', 'requests', 'completed')}
                                  | {'in_flight': len(recovery.get('in_flight', []))},
                      'automatic_counts': cursor.get('bulk_automatic_counts'),
+                     'classification_counts': cursor.get('bulk_classification_counts'),
                      'selection_scope': {'mode': snapshot.get('mode', ''), 'filters': snapshot.get('filters', {})},
                      'apply': {key: apply[key] for key in ('id', 'state', 'total', 'counts')}
-                              | {'reason': apply.get('reason', ''), 'automatic': apply.get('automatic', False)} if apply else None,
+                               | {'reason': apply.get('reason', ''), 'automatic': apply.get('automatic', False),
+                                  'classification': apply['scope'] == AUTOMATIC_CATEGORY_SCOPE} if apply else None,
                      'counts': cursor.get('bulk_counts', dict.fromkeys(BULK_OUTCOMES, 0)),
                      'checkpoint_at': cursor.get('checkpoint_at'),
                      'extra_calls': bulk_extra_calls(operation['request'], cursor) if operation['state'] == 'paused_budget' else 0,
@@ -226,7 +234,6 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
             status = 401 if request.args.get('review_view') and error.code == 'account_disconnected' else error.status
             return jsonify(error={'code': error.code}), status
         except Exception as error:
-            from services.ai_jobs import AIJobError
             status = 500 if request.args.get('review_view') is not None and not isinstance(error, ValueError) else 400
             return jsonify(error={'code': error.code if isinstance(error, AIJobError) else 'job_unavailable'}), getattr(error, 'status', status)
 
@@ -310,9 +317,13 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
         if not count:
             raise AIProviderError('empty_selection')
         service = jobs()
+        previous = service.store.latest_bulk_job(selection.account_id, provider_id)
+        previous_apply = previous.get('bulk_apply', {}) if previous else {}
+        if previous and previous['state'] == 'cancelled' and previous_apply.get('automatic') and previous_apply['state'] == 'interrupted':
+            service.cancel(previous['id'], previous['revision'], run_number=previous['cursor'].get('run_number', 0))
         operation = service.store.create('F5', selection, {'selection_snapshot': resolved,
             'bulk_call_budget': budget, 'bulk_protocol_hash': IPTV_BULK_PROTOCOL_HASH,
-            'bulk_auto_apply': True, **options}, data.get('request_key'))
+            'bulk_auto_apply': True, 'bulk_auto_classify': True, **options}, data.get('request_key'))
         service.start(operation['id'])
         return jsonify({**present_job(operation), 'job_id': operation['id']}), 202
 
@@ -324,6 +335,8 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
         except AIProviderError as error:
             status = 401 if request.args.get('review_view') and error.code == 'account_disconnected' else error.status
             return jsonify(error={'code': error.code}), status
+        except AIJobError as error:
+            return jsonify(error={'code': error.code}), error.status
         except ValueError:
             return jsonify(error={'code': 'invalid_page'}), 400
 
@@ -373,7 +386,8 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
                 dispatch_bulk_apply(job_id, apply, owner, generation, authorize)
             return bulk_apply_response(apply)
         fields(data, ('kind', 'proposal_ids'))
-        if data['kind'] == 'match' and store.snapshot(job_id)['request'].get('bulk_auto_apply'):
+        policy = 'bulk_auto_apply' if data['kind'] == 'match' else 'bulk_auto_classify'
+        if store.snapshot(job_id)['request'].get(policy):
             raise AIProviderError('bulk_apply_is_automatic', 409)
         try:
             with store.explicit_bulk_apply(job_id):
@@ -403,14 +417,20 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
     @app.post('/api/ai/control/turns')
     @local_json
     def ai_control_turn(data):
-        fields(data, ('prompt', 'session_id', 'request_key'))
+        fields(data, ('prompt', 'session_id', 'request_key', 'matched_result_set'))
         if not isinstance(data.get('prompt'), str) or not data['prompt'].strip():
             raise AIProviderError('prompt_required')
         selection = provider.snapshot('F2')
         if selection.provider != 'chatgpt':
             raise AIProviderError('selected_provider_requires_ollama_route', 409)
+        if 'matched_result_set' in data:
+            if not isinstance(data['matched_result_set'], str) or not isinstance(data.get('session_id'), str):
+                raise AIProviderError('matched_selection_unavailable', 409)
+            result = jobs().store.result_sets(data['session_id'], selection.account_id).get(data['matched_result_set'])
+            if not result or not result.title_entries or not result.movies or result.coverage != 'partial':
+                raise AIProviderError('matched_selection_unavailable', 409)
         operation = jobs().store.create('F2', selection,
-            {**{key: data[key] for key in ('prompt', 'session_id') if key in data},
+            {**{key: data[key] for key in ('prompt', 'session_id', 'matched_result_set') if key in data},
              'recommendation_count': provider.public_config()['chatgpt']['recommendation_count']}, data.get('request_key'))
         jobs().start(operation['id'])
         return jsonify({**operation, 'job_id': operation['id']}), 202

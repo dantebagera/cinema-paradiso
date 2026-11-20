@@ -1,5 +1,5 @@
 import Pagination from '../../components/Pagination.jsx';
-import { Input } from '../../components/ui/FormField.jsx';
+import { Input, Select } from '../../components/ui/FormField.jsx';
 import Button from '../../components/ui/Button.jsx';
 import { useEffect, useMemo, useState } from 'react';
 import { ConfirmDialog } from '../../components/LibraryControls.jsx';
@@ -22,6 +22,7 @@ const phases = {
   recovery_comparing: 'Comparing remaining candidates',
   recovery_verifying: 'Verifying recovery selections',
   applying_verified: 'Applying verified matches',
+  applying_categories: 'Saving categories',
   rechecking_search: 'Checking competing matches in TMDB',
   backoff: 'ChatGPT is temporarily unavailable. Waiting before retrying.',
   interrupted: 'CP stopped. Resume to continue from the saved checkpoint.',
@@ -50,7 +51,7 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
   const [confirmation, setConfirmation] = useState(null);
   const [explicitReport, setExplicitReport] = useState(null);
   const [showResults, setShowResults] = useState(false);
-  const { job, error, busy, status, reviewView } = operation;
+  const { job, error, busy, status, reviewView, reviewReason } = operation;
   const bulk = job?.bulk;
   const searchRecheck = bulk?.search_recheck;
   const running = jobIsRunning(job);
@@ -80,8 +81,11 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
   const repairSize = Math.min(Number(size), 50);
   const maximumRequests = validSize ? Math.min(10000, 3 * (ceiling + 2 * Math.ceil(selectedCount / repairSize))) : 0;
   const actionsDisabled = !current || busy || running || applying;
-  const viewPage = Math.min(operation.page, Math.max(1, Math.ceil((counts?.[reviewView] || 0) / (job?.page_size || 20))));
-  const reviewReady = job?.review_view === reviewView && job.page === viewPage;
+  const attention = reviewView === 'needs_attention';
+  const sameReview = job?.review_view === reviewView && (!attention || (job.review_reason || '') === reviewReason);
+  const viewTotal = attention && sameReview ? job.review_total ?? counts?.needs_attention : counts?.[reviewView];
+  const viewPages = Math.max(1, Math.ceil((viewTotal || 0) / (job?.page_size || 20)));
+  const reviewReady = sameReview && job.page === Math.min(operation.page, viewPages);
   const review = useMemo(() => ({
     proposals: (job?.results || []).map(row => ({ ...row, confidence: row.classification_confidence })),
   }), [job?.results]);
@@ -161,7 +165,7 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
           Start matching
         </Button>
       </div>
-      <p>Verified film matches apply automatically. Unresolved titles are available for review.
+      <p>Verified film matches apply automatically. Confident category changes are also saved as matching runs. Unresolved titles are available for review.
         The request ceiling is {formatCount(maximumRequests)}, including first-pass repairs.</p>
       {ceiling > 10000 && <p role="alert">Choose at least {Math.ceil(selectedCount / 10000)} titles per request or narrow the selection.</p>}
       {preparationNotice}
@@ -216,6 +220,8 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
         </Button>}
         {(running || canResume) && <Button type="button"  disabled={!current || busy || (applying && !automaticApply)}
           onClick={operation.cancel}>Cancel matching</Button>}
+        {job.state === 'cancelled' && automaticApply && apply.state === 'interrupted' &&
+          <Button type="button" disabled={!current || busy} onClick={operation.cancel}>Reconcile saved changes</Button>}
       </div>
       {canResume && bulk.catalog_resume_supported && preparationNotice}
       {current && <div role="status">{bulk.resume_after_sync ? 'The catalog changed. Resume from the last saved result.' :
@@ -229,10 +235,12 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
       <small>Last saved checkpoint {bulk.checkpoint_at ? new Date(bulk.checkpoint_at * 1000).toLocaleTimeString() : 'unavailable'}</small>
       {needsCalls && !bulk.extra_calls && <p>The session has reached its request limit. Saved results are available for review.</p>}
       {automatic && bulk.automatic_counts && <p role="status">Automatic Apply · {applySummary(bulk.automatic_counts)}</p>}
+      {bulk.automatic_classification && <p role="status">Category changes · {bulk.classification_counts ?
+        applySummary(bulk.classification_counts) : '0 applied'}</p>}
       {apply && (!automaticApply || applying || apply.reason) && <div className="iptv-bulk-actions" aria-label="Apply progress">
-        <span role="status">{apply.state === 'running' ? 'Applying verified matches' :
+        <span role="status">{apply.state === 'running' ? (apply.classification ? 'Saving categories' : 'Applying verified matches') :
           apply.state === 'stopping' ? 'Stopping Apply' : apply.state === 'interrupted' ? 'Apply interrupted' :
-          apply.state === 'completed' ? 'Apply complete' : 'Apply stopped'} · {applySummary(apply.counts)} · {formatCount(apply.total)} {automaticApply ? 'verified' : 'confirmed'}
+          apply.state === 'completed' ? 'Apply complete' : 'Apply stopped'} · {applySummary(apply.counts)} · {formatCount(apply.total)} {apply.classification ? 'category changes' : automaticApply ? 'verified' : 'confirmed'}
           {apply.reason ? ` · ${apply.reason}` : ''}</span>
         {!automaticApply && apply.state === 'interrupted' && <Button variant="primary" type="button"  disabled={!current || busy}
           onClick={() => controlApply('resume')}>Resume Apply</Button>}
@@ -254,16 +262,27 @@ export default function IPTVBulkMetadataJob({ operation, endpoint, providerName,
         <nav className="iptv-metadata-subtabs" aria-label="Matching proposal views">{views.map(([id, label]) =>
           <button type="button" key={id} className={reviewView === id ? 'is-active' : ''} aria-pressed={reviewView === id}
             onClick={() => chooseView(id)}>{label} ({formatCount(counts[id])})</button>)}</nav>
+        {attention && <div className="iptv-review-filters">
+          <Select aria-label="Filter matching results by reason" value={reviewReason} onChange={event => {
+            operation.setReviewReason(event.target.value);
+            operation.setPage(1);
+          }}>
+            <option value="">All reasons</option><option value="unmatched">No verified match</option>
+            <option value="review">Needs review</option><option value="issue">Scan or save issue</option>
+          </Select>
+        </div>}
         {!reviewReady && <p role="status">Loading proposal page…</p>}
-        {reviewReady && !job.results.length && <p>{views.find(([id]) => id === reviewView)?.[2]}</p>}
+        {reviewReady && !job.results.length && <p>{attention && reviewReason ? 'No results for this reason.' :
+          reviewView === 'classifications' && bulk.automatic_classification ? 'No category changes.' :
+          views.find(([id]) => id === reviewView)?.[2]}</p>}
         {reviewReady && job.results.length > 0 && (reviewView === 'classifications' ?
           <ClassificationPreviewPanel preview={review} eligible={canApplyClassification} busy={actionsDisabled}
-            onApply={ids => applySelected('classification', ids)} onManualMatch={onManualMatch} /> :
-          <MatchProposalPanel key={`${job.id}:${job.page}:${reviewView}`} job={{ job_id: job.id, method: 'chatgpt-bulk',
+            readOnly={bulk.automatic_classification} onApply={ids => applySelected('classification', ids)} onManualMatch={onManualMatch} /> :
+          <MatchProposalPanel key={`${job.id}:${job.page}:${reviewView}:${reviewReason}`} job={{ job_id: job.id, method: 'chatgpt-bulk',
             state: actionsDisabled ? 'running' : 'ready', proposals: job.results }}
             readOnly={automatic || reviewView !== 'pending_matches'} title={views.find(([id]) => id === reviewView)?.[1]}
             busy={actionsDisabled} onApply={ids => applySelected('match', ids)} onManualMatch={onManualMatch} />)}
-        {reviewReady && <Pagination page={job.page} totalPages={Math.max(1, Math.ceil(counts[reviewView] / job.page_size))} onPageChange={operation.setPage}
+        {reviewReady && <Pagination page={job.page} totalPages={viewPages} onPageChange={operation.setPage}
           ariaLabel="Matching proposal pagination" previousAriaLabel="Previous matching proposal page" nextAriaLabel="Next matching proposal page" />}
       </>}
     </section>}

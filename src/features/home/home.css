@@ -107,12 +107,6 @@
 .home-inline-details { margin-top: 16px; min-width: 0; }
 .home-status-grid > .home-inline-details { grid-column: 1 / -1; margin-top: 0; }
 .home-details-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; color: var(--projector-gold); font-size: 12px; }
-.home-details-heading button { display: flex; align-items: center; gap: 8px; min-height: 36px; border: 0; background: none; color: var(--text-muted); cursor: pointer; }
-.home-grid .home-detail-card { min-height: 0; padding: 0; background: var(--surface-ink); }
-.home-grid .home-detail-card .unified-movie-main { --movie-card-poster-width: 192px; --movie-card-poster-height: 288px; grid-template-columns: 192px minmax(0, 1fr); min-height: 0; }
-.home-grid .home-detail-card .unified-movie-poster-large { width: 192px; height: 288px; min-height: 288px; }
-.home-detail-card .unified-chip-row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; width: 100%; }
-.home-detail-body { padding: 12px 16px; }
 .home-trailer-versions { position: fixed; inset: 0; margin: auto; width: min(680px, calc(100% - 32px)); max-height: calc(100dvh - 32px); overflow: auto; padding: 24px; border: 1px solid var(--border-strong); border-radius: var(--radius-card); background: var(--panel-black); color: var(--text-primary); }
 .home-trailer-versions::backdrop { background: #000b; }
 .home-trailer-versions header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }

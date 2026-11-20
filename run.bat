@@ -6,12 +6,13 @@ echo Starting Cinema Paradiso...
 echo Press Ctrl+C to stop the server
 echo.
 
-if not exist ".venv\Scripts\python.exe" (
+set "CREATE_CP_VENV="
+if not exist ".venv\Scripts\python.exe" set "CREATE_CP_VENV=1"
+if not exist ".venv\Lib\site-packages\pip\__main__.py" set "CREATE_CP_VENV=1"
+if defined CREATE_CP_VENV (
     echo Creating Python virtual environment...
-    py -3 -m venv .venv
-    if errorlevel 1 (
-        python -m venv .venv
-    )
+    py -3 "tools\prepare_startup.py" --ensure-venv
+    if errorlevel 1 python "tools\prepare_startup.py" --ensure-venv
     if errorlevel 1 (
         echo Failed to create Python virtual environment. Install Python 3.10+ and try again.
         pause
@@ -19,36 +20,9 @@ if not exist ".venv\Scripts\python.exe" (
     )
 )
 
-echo Installing Python dependencies...
-".venv\Scripts\python.exe" -m pip install -r requirements.txt
+".venv\Scripts\python.exe" "tools\prepare_startup.py"
 if errorlevel 1 (
-    echo Failed to install Python dependencies.
-    pause
-    exit /b 1
-)
-
-where npm.cmd >nul 2>nul
-if errorlevel 1 (
-    echo Node.js 18+ with npm is required to build the React frontend.
-    echo Install Node.js, reopen this window, and run this file again.
-    pause
-    exit /b 1
-)
-
-if not exist "node_modules" (
-    echo Installing frontend dependencies...
-    call npm.cmd install
-    if errorlevel 1 (
-        echo Failed to install frontend dependencies.
-        pause
-        exit /b 1
-    )
-)
-
-echo Building React frontend...
-call npm.cmd run build
-if errorlevel 1 (
-    echo Failed to build React frontend.
+    echo Startup preparation failed. See the error above.
     pause
     exit /b 1
 )

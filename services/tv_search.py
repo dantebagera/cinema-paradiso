@@ -23,7 +23,6 @@ TV_STATUS_CHOICES = (
 )
 TV_STATUS_NAMES = dict(TV_STATUS_CHOICES)
 
-
 def text_key(value):
     return ''.join(c for c in unicodedata.normalize('NFKD', str(value or '')).casefold()
                    if not unicodedata.combining(c))
@@ -158,7 +157,7 @@ class TVSearch:
             raise ValueError('Movie lists cannot filter TV series')
         return result
 
-    def local_rows(self, *, read_context=None):
+    def local_rows(self, *, read_context=None, file_criteria=None):
         context = read_context if read_context is not None else self.repository.library_read_context()
         today = context.today.isoformat()
         rows = {r['id']: {**r['metadata'], 'id': r['id'], 'tmdb_id': r['tmdb_id'], 'title': r['title'],
@@ -166,37 +165,47 @@ class TVSearch:
                              'last_played': 0, 'recently_aired': '', 'file_facts': [], 'episode_files': {}, 'sources': [],
                              'watchlisted': bool(context.curation.get(r['id']))} for r in context.series_records.values()}
         for item in rows.values():
-            for r in self.repository.library_episode_rows(item['id'], read_context=context):
-                if r['air_date'] and r['air_date'] <= today:
-                    item['episode_count'] += 1
-                    item['completed_count'] += bool(r['completed'])
-                    item['recently_aired'] = max(item['recently_aired'], r['air_date'])
-                item['last_played'] = max(item['last_played'], r['last_played'] or 0)
-        versions = {(episode_id,v['file_id']):v for episode_id,values in context.versions.items() for v in values}
-        for episode_id, series_id, file_id in context.source_order:
-            version = versions[episode_id,file_id]
-            if not version['available']:
-                continue
-            item = rows[series_id]
-            item['file_facts'].append(version['facts'])
-            item['episode_files'].setdefault(episode_id, []).append(version['facts'])
-            item['sources'].append(source_claim(Path(version['path']).name))
-        for item in rows.values():
-            item.update(self.read.coverage(item,self.repository.library_episode_rows(item['id'],read_context=context),read_context=context))
-        if self.profile:
+            episodes = self.repository.library_episode_rows(item['id'], read_context=context)
+            item['last_played'] = max((r['last_played'] or 0 for r in episodes), default=0)
+            item['recently_aired'] = max((r['air_date'] for r in episodes if r['air_date'] and r['air_date'] <= today), default='')
+            item.update(self.read.coverage(item, episodes, read_context=context))
+        # Unscoped callers consume the complete ordered facts. Library supplies
+        # only the file predicates required by its current filters and sort.
+        if file_criteria is None:
+            file_criteria = {'facts', 'sources', 'upgrade'}
+        if file_criteria:
+            versions = {(eid, v['file_id']): v for eid, values in context.versions.items() for v in values}
+            for episode_id, series_id, file_id in context.source_order:
+                version = versions[episode_id, file_id]
+                if not version['available']:
+                    continue
+                item = rows[series_id]
+                if 'facts' in file_criteria:
+                    item['file_facts'].append(version['facts'])
+                if 'upgrade' in file_criteria:
+                    item['episode_files'].setdefault(episode_id, []).append(version['facts'])
+                if 'sources' in file_criteria:
+                    item['sources'].append(source_claim(Path(version['path']).name))
+        if self.profile and 'upgrade' in file_criteria:
             from services.acquisition_decision import below_profile_cutoff
             profile = self.profile()
             for item in rows.values():
                 item['upgrade_candidate'] = any(below_profile_cutoff(files, profile) for files in item['episode_files'].values())
         return list(rows.values())
 
-    def library(self, query, page=1, page_size=24, extras=None):
+    def library(self, query, page=1, page_size=24, extras=None, *, cards=False):
         query = self.normalize(query, 'library')
         page, page_size = max(1, int(page)), min(100, max(1, int(page_size)))
         extras = extras or {}
-        context = self.repository.library_read_context()
-        rows = [r for r in self.local_rows(read_context=context) if (r['available_count'] > 0 or r['pending_review_count'] > 0 or r['id'] in context.assigned_ids)
-                and matches(r, query)]
+        groups = {group['type'] for group in query['groups']}
+        sort = extras.get('sort') or query['sort']['key']
+        file_criteria = set()
+        if 'resolution' in groups or extras.get('quality') or extras.get('language') or sort == 'quality':
+            file_criteria.add('facts')
+        if 'library_source' in groups:
+            file_criteria.add('sources')
+        if any(v['id'] == 'upgrade' for group in query['groups'] if group['type'] == 'resolution' for v in group['values']):
+            file_criteria.add('upgrade')
         monitored = set(extras.get('monitored_ids', []))
         if extras.get('progress') not in {None, '', 'watched', 'unwatched', 'in_progress'}:
             raise ValueError('Unsupported TV progress filter')
@@ -212,18 +221,25 @@ class TVSearch:
                 'unwatched': not r['completed_count'], 'in_progress': r['last_played'] > 0 and r['completed_count'] < r['episode_count']}[extras['progress']]) and (
                 not extras.get('availability') or (r['available_count'] > 0 if extras['availability'] == 'available' else r['available_count'] < r['episode_count'])) and (
                 not extras.get('language') or any(set(audio_languages({'audio_language': extras['language']})) & set(audio_languages(f)) for f in r['file_facts']))
-        rows = [r for r in rows if extra_match(r)]
-        rows = sort_rows(rows, extras.get('sort') or query['sort']['key'], query['sort']['direction'])
-        total = len(rows)
-        selected = [(r['id'],r['watchlisted']) for r in rows[(page-1)*page_size:page*page_size]]
-        del rows
-        context.retain_series(identity for identity,_ in selected)
-        items = [{**self.read.detail(identity,read_context=context), 'watchlisted': watchlisted} for identity,watchlisted in selected]
+        with self.repository.library_snapshot(cards=cards, person_filter='person' in groups,
+                                              ordered_bindings=bool(file_criteria)) as (db, context):
+            rows = [r for r in self.local_rows(read_context=context, file_criteria=file_criteria)
+                    if (r['available_count'] or r['pending_review_count'] or r['id'] in context.assigned_ids)
+                    and matches(r, query) and extra_match(r)]
+            rows = sort_rows(rows, sort, query['sort']['direction'])
+            total = len(rows)
+            selected = [r['id'] for r in rows[(page-1)*page_size:page*page_size]]
+            del rows
+            context.retain_series(selected)
+            self.repository.load_display_facts(db, context, selected, cards=cards)
+        if cards:
+            display = self.metadata.display if self.metadata is not None else None
+            items = [self.read.card(identity, read_context=context, display=display) for identity in selected]
+        else:
+            items = [self.read.detail(identity, read_context=context) for identity in selected]
+            if self.metadata is not None:
+                items = [self.metadata.display(row) for row in items]
         del context
-        # The legacy local adapter deliberately has no network metadata owner.
-        # Persisted display fields remain usable while offline.
-        if self.metadata is not None:
-            items = [self.metadata.display(row) for row in items]
         return {'items': items,
                 'page': page, 'page_size': page_size, 'total': total, 'total_pages': max(1, math.ceil(total/page_size)), 'complete': True}
 
@@ -276,28 +292,38 @@ class TVSearch:
             return sorted(values.values(), key=lambda v: v['label'])[:20]
         return [{'id': str(r['id']), 'label': r['name']} for r in self.metadata.request(f'/search/{kind}', query=text)['results'][:20]]
 
-    def discover(self, query, page=1, page_size=20):
+    def discover(self, query, page=1, page_size=20, *, cards=False):
         query = self.normalize(query, 'discover')
         deadline = time.monotonic() + 15
         page = min(500, max(1, int(page)))
         page_size = min(100, max(1, int(page_size)))
+        post_filter = any(group['type'] in {'title', 'person', 'availability', 'viewing_status'}
+                          for group in query['groups'])
+
+        def local_facts(tmdb_ids=None):
+            options = {} if tmdb_ids is None else {'tmdb_ids': tmdb_ids}
+            context = self.repository.library_read_context(**options)
+            return context, {r['tmdb_id']: r for r in self.local_rows(read_context=context)}
+
+        if cards and not post_filter:
+            # Provider membership is final here. Only its page can use local
+            # playback and curation facts, so prepare those shows afresh.
+            return self._discover_page(query, page, page_size, deadline, local_facts, post_filter)
+
         # Local preparation and the first provider read are independent.
         # One worker materializes and closes its own snapshot; no connection is
         # shared across threads or retained while provider requests finish.
-        def local_facts():
-            context = self.repository.library_read_context()
-            return context, {r['tmdb_id']: r for r in self.local_rows(read_context=context)}
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tv-catalog-read') as pool:
             local = pool.submit(local_facts)
             try:
-                return self._discover_page(query, page, page_size, deadline, local)
+                return self._discover_page(query, page, page_size, deadline, lambda _ids=None: local.result(), post_filter)
             except Exception:
                 # Local validation failed first in the previous sequential path.
                 # Preserve that error even if the provider also fails meanwhile.
                 local.result()
                 raise
 
-    def _discover_page(self, query, page, page_size, deadline, local_future):
+    def _discover_page(self, query, page, page_size, deadline, load_local, post_filter):
         groups = {g['type']: g for g in query['groups']}
         params = {}
         mapping = {'genre': 'with_genres', 'keyword': 'with_keywords', 'language': 'with_original_language', 'country': 'with_origin_country'}
@@ -345,7 +371,6 @@ class TVSearch:
             elif not groups and sort == 'auto':
                 path = {'trending_week': '/trending/tv/week', 'trending_today': '/trending/tv/day', 'popular': '/tv/popular',
                         'top_rated': '/tv/top_rated', 'best_all_time': '/tv/top_rated', 'now_playing': '/tv/on_the_air', 'upcoming': '/tv/airing_today'}.get(feed, path)
-        post_filter = bool('title' in groups or 'person' in groups or set(groups) & {'availability', 'viewing_status'})
         needs_detail = bool(('tv_status' in groups and post_filter) or
                             (set(groups) & {'keyword', 'runtime'} and ('title' in groups or 'person' in groups)))
         def enrich(row):
@@ -368,7 +393,7 @@ class TVSearch:
                 row['released_count'] = own.get('episode_count', 0)
             return self.metadata.display(row, deadline=deadline) if hasattr(self.metadata, 'display') else row
         if post_filter:
-            context, local = local_future.result()
+            context, local = load_local()
             # Retain unprocessed/failed detail rows so an outage cannot silently
             # turn a partial filter into a complete zero-result answer.
             local_revision = [(r['tmdb_id'], r['available_count'], r['completed_count'], r['watchlisted'], r['last_played']) for r in local.values()]
@@ -417,21 +442,28 @@ class TVSearch:
         first_provider_page = offset // TMDB_PAGE_SIZE + 1
         if first_provider_page > 500:
             raise ValueError('TV page exceeds the available TMDB results')
-        raw = self.metadata.request(path, page=first_provider_page, **params, _timeout=5, _attempts=1, _deadline=deadline)
-        provider_pages = min(500, max(1, int(raw.get('total_pages') or 1)))
-        provider_total = min(max(0, int(raw.get('total_results') or 0)), provider_pages * TMDB_PAGE_SIZE)
-        last_provider_page = min(provider_pages, (offset + page_size - 1) // TMDB_PAGE_SIZE + 1)
-        raw_pages = [raw]
-        remaining_pages = range(first_provider_page + 1, last_provider_page + 1)
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(remaining_pages)))) as pool:
-            raw_pages.extend(pool.map(
-                lambda provider_page: self.metadata.request(
-                    path, page=provider_page, **params, _timeout=5, _attempts=1, _deadline=deadline
-                ), remaining_pages
-            ))
-        items = [self.metadata.normalize(row) for batch in raw_pages for row in batch.get('results', [])]
+        try:
+            raw = self.metadata.request(path, page=first_provider_page, **params, _timeout=5, _attempts=1, _deadline=deadline)
+            provider_pages = min(500, max(1, int(raw.get('total_pages') or 1)))
+            provider_total = min(max(0, int(raw.get('total_results') or 0)), provider_pages * TMDB_PAGE_SIZE)
+            last_provider_page = min(provider_pages, (offset + page_size - 1) // TMDB_PAGE_SIZE + 1)
+            raw_pages = [raw]
+            remaining_pages = range(first_provider_page + 1, last_provider_page + 1)
+            if remaining_pages:
+                with ThreadPoolExecutor(max_workers=min(4, len(remaining_pages))) as pool:
+                    raw_pages.extend(pool.map(
+                        lambda provider_page: self.metadata.request(
+                            path, page=provider_page, **params, _timeout=5, _attempts=1, _deadline=deadline
+                        ), remaining_pages
+                    ))
+            items = [self.metadata.normalize(row) for batch in raw_pages for row in batch.get('results', [])]
+        except Exception:
+            # With no provider page to scope the read to, preserve the existing
+            # precedence of local validation failures over provider failures.
+            load_local()
+            raise
         items = items[offset % TMDB_PAGE_SIZE:offset % TMDB_PAGE_SIZE + page_size]
-        context, local = local_future.result()
+        context, local = load_local(row['tmdb_id'] for row in items)
         if time.monotonic() >= deadline:
             raise TimeoutError('Metadata search time budget reached')
         with ThreadPoolExecutor(max_workers=4) as pool:
