@@ -4,7 +4,9 @@
 
 Cinema Paradiso runs locally on Windows. Browse the media you own, discover what to watch next, follow movies and TV episodes, review downloads, repair metadata, and play titles through the native player or configured streaming sources. Connect Plex, TMDB, Prowlarr, Xtream IPTV, Ollama, or ChatGPT for the features you want.
 
-**Latest Windows portable release · v3.0.0** · [Download ZIP](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip) · [SHA-256 checksum](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip.sha256)
+**Latest Windows portable release · [v3.1.1](https://github.com/dantebagera/cinema-paradiso/releases/tag/v3.1.1)**
+
+[Download ZIP](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip) · [SHA-256 checksum](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip.sha256) · [What's new](#whats-new-in-v311) · [Installation](#installation)
 
 Your catalog and settings stay on your machine. Configured online integrations contact their respective services. Optional ChatGPT features send the evidence allowed for that task.
 
@@ -76,7 +78,7 @@ AI Control is a review workspace for natural-language requests, using the select
 
 Downloads uses the original qBittorrent WebUI inside Cinema Paradiso. The embedded client is isolated from any qBittorrent installation already registered as the operating system's default torrent client.
 
-- The v3.0.0 portable ZIP includes qBittorrent 5.2.2, FFmpeg 8.1.1, and native player 0.1.37.
+- The v3.1.1 portable ZIP includes qBittorrent 5.2.2, FFmpeg 8.1.1, and native player 0.1.38.
 - Cinema Paradiso submissions are tagged `cinema-paradiso` and download to an incomplete staging folder.
 - Removing an unfinished CP submission in qBittorrent is treated as a normal cancellation; CP does not move its data or update the catalog.
 - Transfer completion, moving the unchanged payload, torrent cleanup, and Library publication are separate steps. A completed transfer can still require import or metadata review; recovery reuses the existing job.
@@ -135,7 +137,7 @@ User lists, Watched and Watchlist states, edited collections, followed releases,
 - Optional: TMDB API key
 - Optional: Ollama or a connected ChatGPT account for AI features
 - Optional: Xtream IPTV subscription
-- FFmpeg for integrated IPTV playback (included in the v3.0.0 portable ZIP)
+- FFmpeg for integrated IPTV playback (included in the v3.1.1 portable ZIP)
 
 ---
 
@@ -143,15 +145,15 @@ User lists, Watched and Watchlist states, edited collections, followed releases,
 
 ### Windows Quick Start
 
-These steps install the v3.0.0 portable release. To run v3.1.1, follow [Manual Setup](#manual-setup).
+These steps install the v3.1.1 portable release on Windows 10 or 11 x64.
 
 1. Install Python 3.10+ and Node.js 18+ with npm if they are not already available.
-2. Download [Cinema-Paradiso-3.0.0-Portable.zip](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip) and its [SHA-256 file](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip.sha256).
-3. Verify the ZIP, extract it into its own folder, and run `run.bat`.
+2. Download [Cinema-Paradiso-3.1.1-Portable.zip](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip) and its [SHA-256 file](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip.sha256).
+3. In PowerShell, run `Get-FileHash .\Cinema-Paradiso-3.1.1-Portable.zip -Algorithm SHA256` and compare the hash with the SHA-256 file. Extract the ZIP into its own folder and run `run.bat`.
 4. The launcher creates a Python environment, installs dependencies, builds the frontend, starts Flask, and opens [http://localhost:5000](http://localhost:5000). Keep its console open to see errors.
 5. Open Settings to configure your library folders and the integrations you need.
 
-The portable ZIP includes native player 0.1.37, qBittorrent 5.2.2, and FFmpeg 8.1.1. It does **not** include Python, Node.js, your credentials, or a preconfigured catalog. First-run dependency installation requires internet access.
+The portable ZIP includes native player 0.1.38, qBittorrent 5.2.2, and FFmpeg 8.1.1. It does **not** include Python, Node.js, your credentials, or a preconfigured catalog. First-run dependency installation requires internet access.
 
 For an existing installation, back up `config.json` and your configured user-data folder before upgrading. Keep your existing data separate from the extracted release and check the configured paths before scanning.
 
@@ -207,7 +209,7 @@ Example:
 
 Only a movie library folder is required. Integrations are optional.
 
-The v3.0.0 portable release bundles qBittorrent, FFmpeg, and the first-party native player. Settings retains the user-triggered qBittorrent update control. Torrent mode and completed/incomplete folders remain configurable.
+The v3.1.1 portable release bundles qBittorrent, FFmpeg, and the first-party native player. Settings retains the user-triggered qBittorrent update control. Torrent mode and completed/incomplete folders remain configurable.
 
 ---
 
