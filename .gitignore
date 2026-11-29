@@ -55,6 +55,7 @@ runtime/ollama/
 runtime/prowlarr/
 runtime/flaresolverr/
 library/
+!/src/features/library/
 release/
 *.zip
 
