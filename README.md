@@ -4,76 +4,18 @@
 
 Cinema Paradiso runs locally on Windows. Browse the media you own, discover what to watch next, follow movies and TV episodes, review downloads, repair metadata, and play titles through the native player or configured streaming sources. Connect Plex, TMDB, Prowlarr, Xtream IPTV, Ollama, or ChatGPT for the features you want.
 
-**Latest release: [v3.0.0 — November 15, 2026](https://github.com/dantebagera/cinema-paradiso/releases/tag/v3.0.0)**
+**Latest Windows portable release · v3.0.0** · [Download ZIP](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip) · [SHA-256 checksum](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip.sha256)
 
-Your catalog and settings stay on your machine. Configured online integrations contact their respective services; optional ChatGPT features send only their permitted task evidence.
+Your catalog and settings stay on your machine. Configured online integrations contact their respective services. Optional ChatGPT features send the evidence allowed for that task.
 
-## What's new in v3.0.0
+## What's new in v3.1.1
 
-This is the first stable release of the work developed through the 3.0 betas. Compared with v2.8.5, CP adds a complete TV workflow, ChatGPT integration, a redesigned desktop, substantially expanded IPTV matching, richer movie details, and new playback and streaming choices.
-
-### TV becomes a full part of Cinema Paradiso
-
-- **TV Library and Discover:** browse series, seasons, episodes, cast, and available files, with TV-specific search, filters, lists, poster editing, and bulk actions.
-- **Import an existing TV collection:** discover show folders, assign series identities, match episodes, and review ambiguous or conflicting files in TV Maintenance. Movie and TV catalogs remain separate.
-- **Follow missing and future episodes:** save the scope and quality you want, then explicitly Start the task. Persistent tasks search for missing releases and newly aired episodes, retain their progress, and expose review and cancellation controls.
-- **Season-pack support:** eligible missing-season tasks search complete season packs as well as individual episodes, while checking episode coverage, identity, and quality.
-- **Download and import review:** inspect candidate releases before manual submission; track transfer, verification, and Library publication separately, with recovery for interrupted imports.
-- **TV playback and Continue Watching:** play the selected local episode version and retain episode progress in the TV catalog.
-
-### A redesigned desktop and Home
-
-- Reworked sidebar, workspace headers, search controls, filters, cards, lists, dialogs, and selection bars across Movies, TV, IPTV, and Settings.
-- Shared buttons, badges, tabs, fields, empty states, and dialog components give common actions a consistent appearance. The Style Guide renders those same production components.
-- A projector-themed Home header and revised dashboard bring Continue Watching, followed releases, trailers, Trending, and Upcoming together.
-- Following has clearer filters, availability counts, expanded details, and a Download action that opens review for available movies.
-- Home retains resolved content during refresh; Trending and Upcoming can finish independently. Upcoming is a preview of up to 20 eligible films, with View all opening Discover.
-- Continue Watching adds View card and keeps only one action menu open at a time. Shared horizontal rails and reveal-on-interaction scrollbars improve navigation.
-
-### ChatGPT alongside Ollama
-
-- Choose ChatGPT or Ollama in Settings. ChatGPT has account sign-in, model selection, connection checks, and feature-readiness messages; existing Ollama workflows remain available.
-- **Pick My Movie:** request a number of recommendations, inspect progress, and continue saved ChatGPT jobs. CP verifies suggested titles against TMDB and reports shortfalls instead of filling the list with duplicates or uncertain matches.
-- **AI Control:** ask for catalog information or prepare Movie, TV, and IPTV actions. Changes use the corresponding native review and confirmation workflows.
-- **Movie Smart Match:** ChatGPT can assist with identity proposals, while CP checks candidates and presents changes for review.
-- **IPTV assistance:** ChatGPT can classify listings and suggest candidate identities, including the resumable bulk workflow below.
-- **Explicit evidence permissions:** Movie identity hints and IPTV title samples have separate opt-in settings. Full file paths, stream URLs, and credentials are excluded from model evidence.
-
-### A larger IPTV metadata and browsing workflow
-
-- Manage multiple configured Xtream providers with separate catalogs, lists, history, and metadata state.
-- Improved first-pass enrichment checks provider IDs and falls back to title/year matching when needed. Accepted identities and manual locks are protected during catalog refresh.
-- Maintenance brings unresolved titles into one Unmatched queue, with filters and consistent selection for follow-up work.
-- Bulk ChatGPT matching has saved progress, request budgets, pause/continue/cancel controls, and recovery after interruption. New bulk jobs automatically apply independently verified matches; uncertain results remain for review.
-- Continue can resume eligible unfinished work after provider sync. Saved search-limited proposals can be rechecked against TMDB without asking ChatGPT to interpret them again.
-- Cast portraits browse movies in the selected provider. The separate Filmography action opens full Movie Discover credits, including titles outside that provider.
-- Discover cards can show IPTV availability from saved provider catalogs. A badge means the title is listed in the saved catalog; it is not a live stream-health check.
-
-### More useful movie cards and discovery
-
-- **Rotten Tomatoes ratings through Plex:** critic and audience scores appear when Plex supplies them. Saved scores for owned movies remain usable offline; missing scores do not block cards or become invented ratings.
-- **Movie awards:** verified film wins appear on supported cards and detail views, with navigation to winning films and role-specific people results.
-- **Collections and related movies:** richer collection browsing, owned-part counts, Recommended/Similar rails, and View all navigation.
-- **People and filmography:** contextual credit browsing and a separate full-filmography action, with return navigation that restores the originating browse state.
-- **Arabic movie defaults:** Arabic films use their Arabic presentation by default where metadata is available, with English still selectable.
-- **Upcoming date filtering:** Home and Discover exclude titles whose known release date is already in the past.
-
-### More playback and streaming choices
-
-- Native player **0.1.37**, up from **0.1.26** in v2.8.5, adds playlists, Previous/Next file controls, visible settings, and a cancellable Up next countdown.
-- Episode queues keep season order and stop at a missing immediate next episode rather than silently skipping it. Playlist controls are hidden for a single item.
-- Native-player menu dismissal, scrolling, Windows window controls, and Unicode file-path handling were improved.
-- Movie Stream opens a source chooser across Home, Library, Discover, and Lists. Configured IPTV sources remain selectable even when web streaming is disabled.
-- Web streaming supports the saved StreamIMDB or VSEmbed choice and custom templates; TV keeps exact episode targeting.
-- **YouTube movie search:** search from Movie Stream using the movie title and runtime. Results must be within ±5% of the known runtime; Arabic films use Arabic search names. Search more and optional Use GPT controls are available. Ordinary search does not invoke GPT, and a duration match alone does not prove that a video is the correct film.
-
-### Loading, downloads, and recovery
-
-- Shared artwork scheduling loads visible posters before backdrops and defers offscreen artwork.
-- Library search coalesces superseded requests; TV prioritizes visible-card enrichment. List filtering and sorting happen before pagination.
-- Completed Movie downloads refresh Library and Following after catalog publication. Import retries retain progress instead of treating transfer completion as proof that a movie is ready.
-- Hybrid torrent identifiers receive more reliable ownership and recovery handling.
-- Embedded qBittorrent Content and Peers requests preserve their query parameters.
+- **Continue Watching** brings local movies and episodes, IPTV, and website streams into one Home rail. CP resumes progress when the player reports it. Website entries reopen the saved page.
+- **Movie Stream** adds **Just find it AI**, an on-demand web search with a connected ChatGPT account. Results prioritize original-language audio and offer in-app playback or a link to the website, depending on the source.
+- **Discover** has a Prowlarr indexer picker, a Recently posted sort, and release counts. Returning to an indexer can show the last successful result while CP checks for new releases.
+- **IPTV Movies** use the shared desktop Movie cards. Maintenance starts with local and TMDB matching, supports optional ChatGPT interpretation, and offers separate web research for unresolved films.
+- **Movie Follow** can catch eligible releases from trusted search results outside RSS after verifying the release page against the movie's IMDb identity. Movie download review closes when the client accepts the submission.
+- **Native player 0.1.38** adds a local clock to the overlay with saved size and time-format settings.
 
 ---
 
@@ -81,7 +23,7 @@ This is the first stable release of the work developed through the 3.0 betas. Co
 
 ### Home
 
-The Home page is the command center. It shows library health, unmatched and identity-review counts, followed release alerts, trending movies, and a selected movie detail panel. Health cards open the exact Cleanup queue that needs attention. The release watchlist is intentionally compact: the Home widget shows only slim rows, while `View all` opens the full followed list.
+The Home page is the command center. It shows library health, unmatched and identity-review counts, followed release alerts, trending movies, and a selected movie detail panel. Health cards open the exact Cleanup queue that needs attention. The compact release watchlist links to the full Following view. Continue Watching shows recent local, IPTV, and website playback.
 
 ### Library
 
@@ -201,6 +143,8 @@ User lists, Watched and Watchlist states, edited collections, followed releases,
 
 ### Windows Quick Start
 
+These steps install the v3.0.0 portable release. To run v3.1.1, follow [Manual Setup](#manual-setup).
+
 1. Install Python 3.10+ and Node.js 18+ with npm if they are not already available.
 2. Download [Cinema-Paradiso-3.0.0-Portable.zip](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip) and its [SHA-256 file](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.0.0/Cinema-Paradiso-3.0.0-Portable.zip.sha256).
 3. Verify the ZIP, extract it into its own folder, and run `run.bat`.
@@ -214,6 +158,8 @@ For an existing installation, back up `config.json` and your configured user-dat
 The GitHub **Source code** archives and a Git clone are for development; they do not include the packaged native runtimes.
 
 ### Manual Setup
+
+Clone `main` to build the v3.1.1 source. The native-player runtimes used by the portable release are packaged separately.
 
 ```bash
 git clone --branch main https://github.com/dantebagera/cinema-paradiso.git
