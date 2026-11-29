@@ -32,7 +32,7 @@ export default function MediaWorkspace({ enabled, context, children, discoverTab
     ? [
       { id: 'explore', label: 'Movies', icon: Compass, media: 'movie' },
       { id: 'shows', label: 'TV Shows', icon: Tv, media: 'tv' },
-      { id: 'browse', label: 'Browse Indexers', icon: Radio, media: 'movie' },
+      { id: 'browse', label: 'Browse Providers', icon: Radio, media: 'movie' },
       { id: 'pick', label: 'Pick My Movie', icon: Bot, media: 'movie' }
     ]
     : [

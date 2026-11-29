@@ -1,10 +1,14 @@
 import { ActionLink } from './components/ui/Button.jsx';
 import SearchField from './features/search/SearchField.jsx';
+import { iptvApi } from './api/iptv.js';
+import { refreshDueIPTVCatalog } from './features/iptv/iptvSyncPolicy.js';
 import WorkspaceEmptyState from './components/WorkspaceEmptyState.jsx';
 import { Input, Select } from './components/ui/FormField.jsx';
 import DialogShell, { DialogHeader } from './components/ui/DialogShell.jsx';
 import Button from './components/ui/Button.jsx';
-import StreamPlayerModal from './components/StreamPlayerModal.jsx';
+import StreamPlayerModal, { StreamPlayerDialog } from './components/StreamPlayerModal.jsx';
+import useContinueWatching from './features/home/useContinueWatching.js';
+import { cancelPendingWebOpen, openWebEpisode, reopenWebHistory } from './api/webHistory.js';
 import usePlayerDialog from './hooks/usePlayerDialog.js';
 import Sidebar, { navItems } from './components/Sidebar.jsx';
 import MediaWorkspace from './features/tv/MediaWorkspace.jsx';
@@ -71,6 +75,7 @@ const MovieListsWorkspace = lazy(() => import('./features/movie-lists/ListsWorks
 const DiscoverWorkspace = lazy(() => import('./features/discover/DiscoverWorkspace.jsx'));
 const AIControlWorkspace = lazy(() => import('./features/ai-control/AIControlWorkspace.jsx'));
 const IPTVWorkspace = lazy(() => import('./features/iptv/IPTVWorkspace.jsx'));
+const IPTVContinuePlayer = lazy(() => import('./features/iptv/IPTVContinuePlayer.jsx'));
 const HomeWorkspace = lazy(() => import('./features/home/HomeWorkspace.jsx'));
 const DownloadsWorkspace = lazy(() => import('./features/downloads/DownloadsWorkspace.jsx'));
 const CleanupWorkspace = lazy(() => import('./features/cleanup/CleanupWorkspace.jsx'));
@@ -227,6 +232,16 @@ function ArchiveApp() {
     typeof window === 'undefined' ? 'home' : sectionFromPath(window.location.pathname, navItems)
   ));
   const [startupWorkAllowed, setStartupWorkAllowed] = useState(() => activeSection !== 'library');
+  const initialSection = useRef(activeSection);
+  useEffect(() => {
+    if (initialSection.current !== 'home' || sessionStorage.getItem('cp-iptv-review-target')) return;
+    let cancelled = false;
+    iptvApi.selectedProvider().then(({ provider }) => {
+      if (cancelled || activeSectionRef.current !== 'home') return;
+      return refreshDueIPTVCatalog(iptvApi, provider);
+    }).catch(() => { /* The IPTV workspace reads sync status and retries due checks on entry. */ });
+    return () => { cancelled = true; };
+  }, []);
   useEffect(() => startCatalogEvents(), []);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(storedSidebarCollapsed);
   const [mountedSections, setMountedSections] = useState(() => new Set([activeSection]));
@@ -234,7 +249,7 @@ function ArchiveApp() {
   const [stats, setStats] = useState(null);
   const [statsError, setStatsError] = useState('');
   const [statsUpdatedAt, setStatsUpdatedAt] = useState(null);
-  const statsRequestRef = useRef(0);
+  const statsRefreshRef = useRef({ running: false, queued: false });
   const [moviesFallback, setMoviesFallback] = useState(false);
   const [homeMoviesRefresh, setHomeMoviesRefresh] = useState(0);
   const [movies, setMovies] = useState([]);
@@ -287,8 +302,11 @@ function ArchiveApp() {
   const [libraryFilterRequest, setLibraryFilterRequest] = useState(null);
   const [libraryFileRequest, setLibraryFileRequest] = useState(null);
   const [homeLists, setHomeLists] = useState([]);
-  const [continueWatching, setContinueWatching] = useState([]);
   const [tvEnabled, setTvEnabled] = useState(false);
+  const watching = useContinueWatching(activeSection === 'home', tvEnabled, streamingConfig.enabled);
+  const loadContinueWatching = watching.refresh;
+  const [iptvContinue, setIPTVContinue] = useState(null);
+  const [webContinueError, setWebContinueError] = useState(null);
   useEffect(() => { let alive = true; const changed = (event) => setTvEnabled(Boolean(event.detail)); window.addEventListener('cp-tv-capability-changed', changed); fetchJson('/api/tv/capabilities').then((data) => { if (alive) { setTvEnabled(Boolean(data.enabled)); if (data.enabled && window.location.pathname.startsWith('/tv/series/')) setStartupWorkAllowed(true); } }).catch(() => {}); return () => { alive = false; window.removeEventListener('cp-tv-capability-changed', changed); }; }, []);
   const workspaceRef = useRef(null);
   const activeSectionRef = useRef(activeSection);
@@ -388,22 +406,47 @@ function ArchiveApp() {
     window.__cpToastTimer = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
+  useEffect(() => {
+    const historyError = event => notify(`Continue Watching: ${event.detail}`, 'error');
+    window.addEventListener('cp-web-history-error', historyError);
+    window.addEventListener('cp-data-root-changed', cancelPendingWebOpen);
+    return () => {
+      cancelPendingWebOpen();
+      window.removeEventListener('cp-data-root-changed', cancelPendingWebOpen);
+      window.removeEventListener('cp-web-history-error', historyError);
+    };
+  }, [notify]);
+
   const refreshHealthStats = useCallback(async () => {
-    const request = ++statsRequestRef.current;
-    setLoading(state => ({ ...state, stats: true }));
-    try {
-      const data = await fetchJson('/api/stats');
-      if (request !== statsRequestRef.current) return;
-      setStats(data);
-      setStatsError('');
-      setStatsUpdatedAt(Date.now());
-    } catch (error) {
-      if (request !== statsRequestRef.current) return;
-      setStatsError(error.message);
-      notify(`Stats unavailable: ${error.message}`, 'error');
-    } finally {
-      if (request === statsRequestRef.current) setLoading(state => ({ ...state, stats: false }));
+    const refresh = statsRefreshRef.current;
+    if (refresh.running) {
+      refresh.queued = true;
+      return;
     }
+    refresh.running = true;
+    setLoading(state => ({ ...state, stats: true }));
+    do {
+      refresh.queued = false;
+      const syncAtStart = refresh.syncGeneration;
+      try {
+        const data = await fetchJson('/api/stats');
+        if (refresh !== statsRefreshRef.current) return;
+        refresh.generation = data.catalog_generation;
+        if (refresh.syncGeneration !== syncAtStart && refresh.generation < refresh.syncGeneration) {
+          refresh.queued = true;
+        }
+        setStats(data);
+        setStatsError('');
+        setStatsUpdatedAt(Date.now());
+      } catch (error) {
+        if (refresh !== statsRefreshRef.current) return;
+        if (refresh.queued) continue;
+        setStatsError(error.message);
+        notify(`Stats unavailable: ${error.message}`, 'error');
+      }
+    } while (refresh.queued);
+    refresh.running = false;
+    setLoading(state => ({ ...state, stats: false }));
   }, [notify]);
 
   useEffect(() => {
@@ -440,16 +483,6 @@ function ArchiveApp() {
     window.addEventListener('cp-curation-changed', loadHomeLists);
     return () => window.removeEventListener('cp-curation-changed', loadHomeLists);
   }, [activeSection, loadHomeLists]);
-
-  const loadContinueWatching = useCallback(async () => {
-    try {
-      const data = await fetchJson('/api/player/continue-watching?limit=50');
-      const tv = tvEnabled ? await fetchJson('/api/tv/continue-watching').catch(() => ({ items: [] })) : { items: [] };
-      setContinueWatching([...(data.items || []), ...tv.items]);
-    } catch {
-      // Playback history is optional while the OS player remains selected.
-    }
-  }, [tvEnabled]);
 
   const refreshPowerStatus = useCallback(async () => {
     try {
@@ -508,13 +541,6 @@ function ArchiveApp() {
     }
   }, [notify]);
 
-  useEffect(() => {
-    if (activeSection !== 'home') return undefined;
-    loadContinueWatching();
-    const timer = window.setInterval(loadContinueWatching, 15000);
-    return () => window.clearInterval(timer);
-  }, [activeSection, loadContinueWatching]);
-
   const toggleHomeSystemList = useCallback(async (systemType, movie, owned) => {
     const payload = discoverMoviePayload(movie, owned);
     const active = listsForDiscoverMovie(movie, homeLists, owned).some((list) => (
@@ -570,8 +596,31 @@ function ArchiveApp() {
 
   useEffect(() => {
     if (activeSection !== 'home') return undefined;
+    let timer;
+    const onCatalogReady = ({ detail }) => {
+      if (detail?.type === 'catalog-sync') {
+        const refresh = statsRefreshRef.current;
+        const initialSync = refresh.syncGeneration == null;
+        refresh.syncGeneration = detail.generation;
+        // Home already reads on entry. A sync crossing that read is checked
+        // against its response; a failed initial read keeps its Retry action.
+        if (refresh.running || refresh.generation >= detail.generation ||
+            (initialSync && refresh.generation == null)) return;
+      }
+      // Batch nearby commits without pushing the refresh back on every event.
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        refreshHealthStats();
+      }, 120);
+    };
+    window.addEventListener(CATALOG_READY_EVENT, onCatalogReady);
     refreshHealthStats();
-    return () => { statsRequestRef.current += 1; };
+    return () => {
+      window.removeEventListener(CATALOG_READY_EVENT, onCatalogReady);
+      window.clearTimeout(timer);
+      statsRefreshRef.current = { running: false, queued: false };
+    };
   }, [activeSection, refreshHealthStats]);
 
   const loadHomeUpcoming = useCallback(({ resume = false } = {}) => {
@@ -899,6 +948,7 @@ function ArchiveApp() {
 
   const activateSection = useCallback((id) => {
     const currentSection = activeSectionRef.current;
+    if (id !== currentSection) cancelPendingWebOpen();
     const workspace = workspaceRef.current;
     if (workspace && currentSection) {
       sectionScrollPositionsRef.current[currentSection] = workspace.scrollTop;
@@ -951,7 +1001,7 @@ function ArchiveApp() {
       source: originSection === 'iptv' ? 'IPTV' : originSection === 'home' ? 'Home' : 'Library',
       fullFilmography,
       award,
-      ...(award ? {origin:{section:originSection,label:movie?.title || 'Movies'}} : {}),
+      ...(award || originSection === 'iptv' ? {origin:{section:originSection,label:movie?.title || 'Movies'}} : {}),
       movie: {
         title: movie?.title || 'Movie',
         year: movie?.year || ''
@@ -979,6 +1029,7 @@ function ArchiveApp() {
       requestId: Number(current?.requestId || 0) + 1,
       type: 'collection',
       source: 'Collection',
+      ...(activeSectionRef.current === 'iptv' ? { origin: { section: 'iptv', label: 'IPTV' } } : {}),
       movie: {
         title: movie?.title || 'Movie',
         year: movie?.year || ''
@@ -1024,7 +1075,7 @@ function ArchiveApp() {
   const openRelatedInDiscover = useCallback((movie, selectedMovie, relationship = {}) => {
     if (!movie?.tmdb_id) return;
     const origin = activeSectionRef.current;
-    setDiscoverActiveTab('explore');
+    // Discover captures the origin card and scroll before switching to related results.
     setDiscoverRelationshipRequest((current) => ({
       requestId: Number(current?.requestId || 0) + 1,
       type: 'related', movie, selectedMovie,
@@ -1053,6 +1104,7 @@ function ArchiveApp() {
   }, [followed, applyFollowedResult, notify]);
 
   const playLocal = useCallback(async (path, options = {}) => {
+    cancelPendingWebOpen();
     try {
       const result = await fetchJson('/api/player/play', {
         method: 'POST',
@@ -1076,7 +1128,28 @@ function ArchiveApp() {
   }, [loadContinueWatching, notify]);
 
   const playWatching = useCallback(async (item, restart = false) => {
-    if (item.media_type !== 'tv') return playLocal(item.path_key, { restart });
+    cancelPendingWebOpen();
+    const source = item.source;
+    if (source.type === 'iptv') {
+      setIPTVContinue({ item, intent: restart ? 'restart' : item.action === 'resume' ? 'resume' : 'normal' });
+      return;
+    }
+    if (source.type === 'web') {
+      setWebContinueError(null);
+      try {
+        await reopenWebHistory(item, { restart }, next => setStreamModal({
+          ...next, onSourceUnavailable: message => {
+            setStreamModal(null);
+            setWebContinueError({ item, restart, message });
+          },
+        }));
+      } catch (error) {
+        setWebContinueError({ item, restart, message: error.message });
+      }
+      return;
+    }
+    if (source.type === 'local_movie') return playLocal(source.path_key, { restart });
+    if (source.type !== 'local_tv') return;
     if (!item.primary_action.playable) {
       window.history.pushState({}, '', `/tv/series/${item.id}`);
       window.dispatchEvent(new PopStateEvent('popstate'));
@@ -1090,17 +1163,28 @@ function ArchiveApp() {
 
   const removeContinueWatching = useCallback(async (item) => {
     try {
-      await fetchJson(item.media_type === 'tv' ? `/api/tv/series/${item.id}/hide-progress` : '/api/player/progress/clear', {
+      const source = item.source;
+      const endpoint = {
+        local_tv: `/api/tv/series/${source.series_id}/hide-progress`,
+        local_movie: '/api/player/progress/clear',
+        web: '/api/web-history/hide',
+        iptv: `/api/iptv/providers/${encodeURIComponent(source.provider_id)}/history/hide`
+      }[source.type];
+      const result = await fetchJson(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path_key: item.path_key })
+        body: JSON.stringify(source)
       });
-      setContinueWatching((current) => current.filter((entry) => entry.path_key !== item.path_key));
+      await loadContinueWatching();
+      if (result.ignored || result.changed === false) {
+        notify(`Viewing history for ${item.title} changed. The row has been refreshed.`, 'neutral');
+        return;
+      }
       notify(`${item.title} removed from Continue Watching`, 'neutral');
     } catch (error) {
       notify(`Could not remove progress: ${error.message}`, 'error');
     }
-  }, [notify]);
+  }, [loadContinueWatching, notify]);
 
   const viewContinueWatchingCard = useCallback((item) => {
     if (!item.tmdb_id) {
@@ -1113,15 +1197,11 @@ function ArchiveApp() {
   function streamEpisode(series, target) {
     const embedUrl = streamingConfig.enabled && buildTvStreamTemplateUrl(streamingConfig.tv_url_template, target);
     if (!embedUrl) return;
-    if (streamingConfig.tv_stream_mode === 'browser') {
-      window.open(embedUrl, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    setStreamModal({ title: `${series.title} · ${target.code || ''} ${target.title || ''}`, year: '', embedUrl,
-      sandboxed: streamingConfig.tv_stream_sandboxed });
+    openWebEpisode(series, target, streamingConfig, embedUrl, setStreamModal).catch(error => notify(error.message, 'error'));
   }
 
   const streamMovie = useCallback((movie, highlightedProviderId = '') => {
+    cancelPendingWebOpen();
     setStreamModal({ title: movie?.title || 'Stream', year: movie?.year || '', movie,
       highlightedProviderId, requestId: Date.now() });
   }, []);
@@ -1137,6 +1217,7 @@ function ArchiveApp() {
     homeTrailerSession = false,
     movie = null
   }) => {
+    cancelPendingWebOpen();
     setTrailerModal({
       title,
       year,
@@ -1336,7 +1417,14 @@ function ArchiveApp() {
                 onToggleSystemList={toggleHomeSystemList}
                 onEditPoster={editHomePoster}
                 onOpenFileDetails={openOwnedFileDetails}
-                continueWatching={continueWatching}
+                continueWatching={watching.items}
+                continueTab={watching.tab}
+                onContinueTabChange={watching.selectTab}
+                continueLoading={watching.loading}
+                continueErrors={watching.errors}
+                continueHasItems={watching.hasItems}
+                onRetryContinueWatching={loadContinueWatching}
+                onChooseWatchingSource={streamingAvailable ? streamMovie : undefined}
                 onResumeWatching={resumeHomeWatching}
                 onRestartWatching={restartHomeWatching}
                 onRemoveWatching={removeContinueWatching}
@@ -1459,6 +1547,8 @@ function ArchiveApp() {
           <div className="workspace-panel" hidden={activeSection !== 'iptv'}>
             <Suspense fallback={<div className="loading-state"><Loader2 className="spin" size={20} /></div>}>
               <IPTVWorkspace notify={notify} followed={followed} active={activeSection === 'iptv'}
+                onPlayLocal={playLocal} onTrailer={openTrailerModal} onEditPoster={editHomePoster}
+                onCollectionBrowse={openCollectionInDiscover}
                 onOpenSettings={openIPTVSettings} onOpenDiscoverPerson={openPersonInDiscover} />
             </Suspense>
           </div>
@@ -1525,12 +1615,30 @@ function ArchiveApp() {
           onClose={() => setTrailerModal(null)}
         />
       )}
+      {iptvContinue && <Suspense fallback={null}>
+        <IPTVContinuePlayer {...iptvContinue}
+          onClose={() => { setIPTVContinue(null); loadContinueWatching(); }}
+          onChooseSource={iptvContinue.item.can_choose_source && streamingAvailable ? () => {
+            setIPTVContinue(null);
+            streamMovie(iptvContinue.item);
+          } : undefined} />
+      </Suspense>}
+      {webContinueError && <StreamPlayerDialog title={webContinueError.item.title} onClose={() => setWebContinueError(null)}>
+        <WorkspaceEmptyState title={`${webContinueError.item.provider_name} is unavailable`}
+          description={webContinueError.message} actions={<>
+            <Button onClick={() => playWatching(webContinueError.item, webContinueError.restart)}>Retry</Button>
+            {webContinueError.item.can_choose_source && streamingAvailable && <Button onClick={() => {
+              streamMovie(webContinueError.item);
+              setWebContinueError(null);
+            }}>Choose another source</Button>}
+          </>} />
+      </StreamPlayerDialog>}
       {streamModal && (
         <StreamPlayerModal
           key={streamModal.requestId || streamModal.embedUrl}
           config={streamingConfig}
           state={streamModal}
-          onClose={() => setStreamModal(null)}
+          onClose={() => { setStreamModal(null); loadContinueWatching(); }}
         />
       )}
       {posterEditor && (
@@ -1590,7 +1698,7 @@ function TrailerModal({ state, followed = [], onFollow, onViewDetails, onClose }
   const isHomeTrailerSession = Boolean(homeTrailerSession && activeVideo?.video_id);
   const activeKicker = isHomeTrailerSession ? (activeVideo?.source_name || 'New Trailers') : kicker;
   const matchedMovie = movieResolution.movie;
-  const matchedMovieGenres = matchedMovie?.genres?.slice(0, 2).join(' · ');
+  const matchedMovieGenres = matchedMovie?.genres?.slice(0, 2).join(' Â· ');
   const matchedMovieFollowed = Boolean(matchedMovie && followed.some((movie) => (
     (matchedMovie.tmdb_id && String(movie?.tmdb_id || '') === String(matchedMovie.tmdb_id))
     || movieKey(movie) === movieKey(matchedMovie)
@@ -1873,7 +1981,7 @@ function TrailerModal({ state, followed = [], onFollow, onViewDetails, onClose }
               {movieResolution.status === 'loading' ? (
                 <div className="trailer-movie-match-status">
                   <Loader2 className="spin" size={18} />
-                  <div><strong>Matching this trailer to TMDB…</strong><small>Playback continues while Cinema Paradiso checks the movie.</small></div>
+                  <div><strong>Matching this trailer to TMDBâ€¦</strong><small>Playback continues while Cinema Paradiso checks the movie.</small></div>
                 </div>
               ) : matchedMovie ? (
                 <>
@@ -2010,6 +2118,16 @@ function TrailerRecommendationGrid({ className, title, videos, onSelect }) {
 
 
 function TorrentModal({ state, onClose, notify }) {
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  function closeAfterSubmission() {
+    if (mountedRef.current) onClose();
+  }
+
   const initialQuery = `${state.title || ''} ${state.year || ''}`.trim();
   const [manualQuery, setManualQuery] = useState(initialQuery);
   const [titleFilter, setTitleFilter] = useState('');
@@ -2265,6 +2383,7 @@ function TorrentModal({ state, onClose, notify }) {
                     imdbId={identity.imdb_id}
                     upgrade={state.upgrade}
                     notify={notify}
+                    onSubmitted={closeAfterSubmission}
                   />
                 </article>
               );

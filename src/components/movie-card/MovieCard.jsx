@@ -1,5 +1,6 @@
 import Badge from '../ui/Badge.jsx';
-import { CalendarDays, ChevronDown, ChevronRight, Film, Loader2, MoreHorizontal, Play, RotateCcw, Star, X } from 'lucide-react';
+import Button from '../ui/Button.jsx';
+import { CalendarDays, ChevronDown, ChevronRight, Film, ListVideo, Loader2, MoreHorizontal, Play, Radio, RotateCcw, Star, X } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { centeredWorkspaceScroll } from './expandedCardViewport.js';
 import { useMediaCardArtwork, useMediaPosterSource, usePrioritizedCardPoster } from './cardArtwork.js';
@@ -30,6 +31,7 @@ export function ExpandedRating({ rating, voteCount }) {
 export function UnifiedMoviePoster({
   title,
   posterUrl,
+  artworkKind = 'poster',
   large,
   className = '',
   children,
@@ -50,7 +52,9 @@ export function UnifiedMoviePoster({
   return (
     <div ref={posterRef} className={cx('unified-movie-poster', large && 'unified-movie-poster-large', className)}>
       {posterUrl && !imageFailed ? (
-        <img ref={imageRef} src={posterSource} alt={`${title} poster`} loading="lazy" fetchPriority="high" onError={() => setImageFailed(true)} />
+        <img ref={imageRef} src={posterSource} alt={`${title} ${artworkKind}`} loading="lazy" fetchPriority="high" onError={() => setImageFailed(true)} />
+      ) : artworkKind === 'logo' ? (
+        <Radio size={large ? 42 : 30} />
       ) : (
         <Film size={large ? 42 : 30} />
       )}
@@ -336,16 +340,19 @@ export function ContinueMovieCard({
   title,
   posterUrl,
   backdropUrl,
-  progress = 0,
+  artworkKind,
+  progress,
+  playLabel,
   remainingLabel,
   menuGroup,
   onResume,
   onRestart,
   onRemove,
-  onViewCard
+  onViewCard,
+  onChooseSource
 }) {
   const displayTitle = title || 'Untitled';
-  const boundedProgress = Math.max(0, Math.min(1, Number(progress) || 0));
+  const boundedProgress = Number.isFinite(progress) ? Math.max(0, Math.min(1, progress)) : null;
   const cardRef = useRef(null);
   const artworkStyle = useMediaCardArtwork(cardRef, backdropUrl, posterUrl);
 
@@ -354,7 +361,10 @@ export function ContinueMovieCard({
       <UnifiedMoviePoster
         title={displayTitle}
         posterUrl={posterUrl}
+        artworkKind={artworkKind}
         className="continue-movie-poster"
+        playLabel={playLabel}
+        playTitle={playLabel}
         showPlayOverlay
         onPlay={onResume}
       >
@@ -363,39 +373,19 @@ export function ContinueMovieCard({
             <MoreHorizontal size={17} />
           </summary>
           <div>
-            <button
-              type="button"
-              onClick={(event) => {
-                event.currentTarget.closest('details')?.removeAttribute('open');
-                onRestart();
-              }}
-            >
-              <RotateCcw size={14} /> Restart
-            </button>
-            <button
-              type="button"
-              onClick={(event) => {
-                event.currentTarget.closest('details')?.removeAttribute('open');
-                onRemove();
-              }}
-            >
-              <X size={14} /> Remove
-            </button>
-            {onViewCard && (
-              <button
-                type="button"
-                onClick={(event) => {
+            {[[onRestart, RotateCcw, 'Restart'], [onRemove, X, 'Remove'], [onViewCard, Film, 'View card'],
+              [onChooseSource, ListVideo, 'Choose another source']].map(([action, Icon, label]) => action && (
+                <Button key={label} variant="menuRow" type="button" icon={Icon} iconSize={14} onClick={event => {
                   event.currentTarget.closest('details')?.removeAttribute('open');
-                  onViewCard();
-                }}
-              >
-                <Film size={14} /> View card
-              </button>
-            )}
+                  action();
+                }}>
+                  {label}
+                </Button>
+              ))}
           </div>
         </details>
       </UnifiedMoviePoster>
-      <div
+      {boundedProgress != null && <div
         className="continue-movie-progress"
         role="progressbar"
         aria-label={`${displayTitle} playback progress`}
@@ -404,7 +394,7 @@ export function ContinueMovieCard({
         aria-valuenow={Math.round(boundedProgress * 100)}
       >
         <span style={{ width: `${boundedProgress * 100}%` }} />
-      </div>
+      </div>}
       <h3 dir="auto" title={displayTitle}>{displayTitle}</h3>
       <p>{remainingLabel}</p>
     </article>

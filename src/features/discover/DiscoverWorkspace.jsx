@@ -1,3 +1,6 @@
+import { useIndexerBrowse } from './useIndexerBrowse.js';
+import IconChoicePicker from '../../components/ui/IconChoicePicker.jsx';
+import { indexerLogos } from './indexerLogos.js';
 import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
 import Button, { StreamButton } from '../../components/ui/Button.jsx';
@@ -18,7 +21,7 @@ import WorkspaceChrome from '../../components/WorkspaceChrome.jsx';
 import WorkspaceSelectionBar from '../../components/WorkspaceSelectionBar.jsx';
 import {
   AlertTriangle, Bot, CheckCircle2, CirclePlus, Compass, Film, Loader2,
-  MonitorPlay, Play, Radio, RefreshCcw, Search, Star, Wand2, X
+  LayoutGrid, Layers, LockKeyhole, MonitorPlay, Play, Radio, RefreshCcw, Search, Star, Wand2, X
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { restoreWorkspaceScroll } from '../../components/movie-card/expandedCardViewport.js';
@@ -53,10 +56,10 @@ import { cx, formatCount, movieKey } from '../../utils/appUtils.js';
 import useCardGridMetrics from '../../hooks/useCardGridMetrics.js';
 import useMovieCollectionCache from '../../hooks/useMovieCollectionCache.js';
 import {
-  discoverMoviePayload, filterEnrichedIndexerResults, listsForDiscoverMovie,
+  discoverMoviePayload, listsForDiscoverMovie,
   ownedMovieFor, removeOwnershipPaths, replaceOwnershipScope, sortTorrentVariants
 } from '../../discoverUtils.js';
-import { applySystemListState, getCompactQualityLabel, isLowQuality, movieIdentityKey, moviePayload, resolutionRank } from '../../utils/libraryUtils.js';
+import { applySystemListState, getCompactQualityLabel, isLowQuality, movieIdentityKey, moviePayload } from '../../utils/libraryUtils.js';
 import { formatVoteCount } from '../../utils/moviePresentation.js';
 
 const discoverLists = [
@@ -189,16 +192,12 @@ export default function DiscoverWorkspace({
   const [discoverMode, setDiscoverMode] = useState('discover');
   const [discoverLoading, setDiscoverLoading] = useState(false);
   const [discoverError, setDiscoverError] = useState('');
-  const [browseRows, setBrowseRows] = useState([]);
-  const [browseHiddenCount, setBrowseHiddenCount] = useState(0);
-  const [browseLoading, setBrowseLoading] = useState(false);
-  const [browseError, setBrowseError] = useState('');
-  const [browseHasLoaded, setBrowseHasLoaded] = useState(false);
-  const [browseMode, setBrowseMode] = useState('idle');
   const [browseResolution, setBrowseResolution] = useState('all');
-  const [browseIndexer, setBrowseIndexer] = useState('all');
   const [browseIndexerOptions, setBrowseIndexerOptions] = useState([]);
   const [browseIndexerLoading, setBrowseIndexerLoading] = useState(false);
+  const [browseIndexerError, setBrowseIndexerError] = useState('');
+  const [pickerExpanded, setPickerExpanded] = useState(true);
+  const [indexerListAttempt, setIndexerListAttempt] = useState(0);
   const [browseSort, setBrowseSort] = useState('seeders-desc');
   const [selectedVariants, setSelectedVariants] = useState({});
   const [pickPrompt, setPickPrompt] = useState('');
@@ -365,6 +364,27 @@ export default function DiscoverWorkspace({
       // Ownership is best effort for online discovery.
     }
   }
+
+  const browse = useIndexerBrowse({
+    sort: browseSort, resolution: browseResolution, onOwnership: checkOwnership, indexers: browseIndexerLoading || browseIndexerError ? null : browseIndexerOptions,
+    onIndexers: setBrowseIndexerOptions,
+    onScopeChange: () => {
+      setSelectedVariants({});
+      setSelectedDiscoverByKey(new Map());
+    }
+  });
+  const { rows: browseRows, filtered: filteredBrowseRows, loadBrowse } = browse;
+  const { started: browseHasLoaded, source: browseIndexer, loading: browseLoading, error: browseError } = browse.view;
+  const browseMode = !browseHasLoaded ? 'idle' : browse.view.query ? 'search' : 'latest';
+  const browseHiddenCount = browseRows.filter(row => !row.metadata?.tmdb_id).length;
+  const releaseCount = browseRows.reduce((total, row) => total + (row.release_count ?? row.variants.length), 0);
+  const checkedAt = browse.view.pending?.checked_at || browse.view.shown?.checked_at;
+  const feedSummary = browse.view.shown && [
+    `${formatCount(browseRows.length)} movie${browseRows.length === 1 ? '' : 's'} from ${formatCount(releaseCount)} release${releaseCount === 1 ? '' : 's'}`,
+    filteredBrowseRows.length !== browseRows.length && `${formatCount(filteredBrowseRows.length)} shown`,
+    checkedAt && `Last checked ${new Date(checkedAt).toLocaleString()}`,
+    browseLoading && 'Checking…'
+  ].filter(Boolean).join(' · ');
 
   const ownershipScopeMovies = useMemo(() => (
     [...discoverResults, ...browseRows, ...pickResults].filter((movie) => movie?.title)
@@ -1212,7 +1232,7 @@ export default function DiscoverWorkspace({
       const previous = relationshipRequest.origin
         ? { label: relationshipRequest.origin.label, externalSection: relationshipRequest.origin.section }
         : { ...currentDiscoverSnapshot(relationshipRequest.originTab || 'explore'),
-          label: relationshipRequest.originTab === 'pick' ? 'Pick My Movie' : relationshipRequest.originTab === 'browse' ? 'Browse Indexers' : (discoverContext?.label || 'Discover') };
+          label: relationshipRequest.originTab === 'pick' ? 'Pick My Movie' : relationshipRequest.originTab === 'browse' ? 'Browse Providers' : (discoverContext?.label || 'Discover') };
       if (!relationshipRequest.origin) pushDiscoverBrowserEntry(previous);
       const history = relationshipRequest.origin ? [previous] : [...discoverHistory, previous];
       setDiscoverSearchKind('movies');
@@ -1227,7 +1247,7 @@ export default function DiscoverWorkspace({
       return;
     }
     if (relationshipRequest.type === 'collection') {
-      browseCollection('explore', relationshipRequest.movie, relationshipRequest.collection)
+      browseCollection('explore', relationshipRequest.movie, relationshipRequest.collection, { origin: relationshipRequest.origin })
         .finally(() => setIsNavigatingDiscoverContext(false));
       return;
     }
@@ -1254,7 +1274,9 @@ export default function DiscoverWorkspace({
       setIsNavigatingDiscoverContext(false);
       return;
     }
-    setDiscoverHistory((history) => [...history, currentDiscoverSnapshot()]);
+    setDiscoverHistory((history) => relationshipRequest.origin
+      ? [{ label: relationshipRequest.origin.label, externalSection: relationshipRequest.origin.section }]
+      : [...history, currentDiscoverSnapshot()]);
     setExpandedMovieKey('');
     if (relationshipRequest.fullFilmography) {
       clearDiscoverCriteriaForFilmography();
@@ -1316,7 +1338,7 @@ export default function DiscoverWorkspace({
   async function browsePersonAwards(target,movie,role,person,award) {
     const context=buildPersonAwardsContext(person,role,award);
     if (!context) return;
-    const previous={...currentDiscoverSnapshot(target),label:target==='pick' ? 'Pick My Movie' : target==='browse' ? 'Browse Indexers' : (discoverContext?.label || 'Discover')};
+    const previous={...currentDiscoverSnapshot(target),label:target==='pick' ? 'Pick My Movie' : target==='browse' ? 'Browse Providers' : (discoverContext?.label || 'Discover')};
     pushDiscoverBrowserEntry(previous);
     setDiscoverHistory(history=>[...history,previous]);
     setIsNavigatingDiscoverContext(true);setActiveTab('explore');clearDiscoverCriteriaForFilmography();
@@ -1324,10 +1346,10 @@ export default function DiscoverWorkspace({
     finally {setIsNavigatingDiscoverContext(false);}
   }
 
-  async function browseCollection(target, movie, collection) {
+  async function browseCollection(target, movie, collection, { origin } = {}) {
     if (!collection?.id) return;
     const isPick = target === 'pick';
-    const snapshot = isPick ? currentPickSnapshot() : currentDiscoverSnapshot();
+    const snapshot = origin ? { label: origin.label, externalSection: origin.section } : isPick ? currentPickSnapshot() : currentDiscoverSnapshot();
     const { controller, requestSeq } = isPick ? beginPickRequest() : beginDiscoverRequest();
     if (isPick) {
       setPickLoading(true);
@@ -1552,76 +1574,6 @@ export default function DiscoverWorkspace({
     notify(`${movie.title} ${active ? 'removed from' : 'added to'} ${systemType === 'watched' ? 'Watched' : 'Watchlist'}`);
   }
 
-  async function fetchIndexerMetadata(row) {
-    try {
-      const params = new URLSearchParams({ title: row.parsed_title || row.title || '' });
-      if (row.parsed_year) params.set('year', row.parsed_year);
-      const metadata = await fetchJson(`/api/metadata?${params.toString()}`);
-      return { ...row, metadata };
-    } catch {
-      return { ...row, metadata: {} };
-    }
-  }
-
-  const loadBrowseIndexers = useCallback(async () => {
-    setBrowseIndexerLoading(true);
-    try {
-      const data = await fetchJson('/api/explore/indexers');
-      setBrowseIndexerOptions(data.indexers || []);
-    } catch (error) {
-      setBrowseError((current) => current || `Indexer list unavailable: ${error.message}`);
-    } finally {
-      setBrowseIndexerLoading(false);
-    }
-  }, []);
-
-  async function loadBrowse({ query = browseQuery } = {}) {
-    const search = String(query || '').trim();
-    setBrowseLoading(true);
-    setBrowseError('');
-    setBrowseHasLoaded(true);
-    setBrowseMode(search ? 'search' : 'latest');
-    setBrowseHiddenCount(0);
-    setBrowseRows([]);
-    setSelectedVariants({});
-    setSelectedDiscoverByKey(new Map());
-    try {
-      const params = new URLSearchParams();
-      if (search) {
-        params.set('q', search);
-      } else {
-        params.set('latest', '1');
-      }
-      if (browseIndexer !== 'all') {
-        params.set('indexer_id', browseIndexer);
-      }
-      const url = `/api/explore/browse?${params.toString()}`;
-      const data = await fetchJson(url);
-      if (data.indexers?.length) setBrowseIndexerOptions(data.indexers);
-      const rows = data.results || [];
-      const baseRows = filterEnrichedIndexerResults(rows);
-      setBrowseRows(baseRows);
-      setBrowseHiddenCount(baseRows.length);
-      checkOwnership(baseRows);
-      const enriched = [];
-      for (let index = 0; index < rows.length; index += 8) {
-        const batch = await Promise.all(rows.slice(index, index + 8).map(fetchIndexerMetadata));
-        enriched.push(...batch);
-        const filtered = filterEnrichedIndexerResults([...enriched, ...rows.slice(index + 8)]);
-        setBrowseRows(filtered);
-        setBrowseHiddenCount(filtered.filter((row) => !row.metadata || !row.metadata.tmdb_id).length);
-      }
-      const filtered = filterEnrichedIndexerResults(enriched);
-      setBrowseRows(filtered);
-      setBrowseHiddenCount(filtered.filter((row) => !row.metadata || !row.metadata.tmdb_id).length);
-      checkOwnership(filtered);
-    } catch (error) {
-      setBrowseError(error.message);
-    } finally {
-      setBrowseLoading(false);
-    }
-  }
-
   const gptPickAction = pickAction(gpt.job, pickPrompt, pickCount, pickDraftEdits);
   useEffect(() => { setPickDraftEdits({}); }, [gpt.job?.id]);
 
@@ -1785,41 +1737,32 @@ export default function DiscoverWorkspace({
   }, [searchRequest]);
 
   useEffect(() => {
-    if (activeTab === 'browse') {
-      setBrowseError('');
-      if (!browseIndexerOptions.length && !browseIndexerLoading) {
-        loadBrowseIndexers();
-      }
-    }
-  }, [activeTab, browseIndexerOptions.length, browseIndexerLoading, loadBrowseIndexers]);
+    if (activeTab !== 'browse') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setBrowseIndexerLoading(true);
+    setBrowseIndexerError('');
+    fetchJson('/api/explore/indexers', { signal })
+      .then(data => { if (!signal.aborted) setBrowseIndexerOptions(data.indexers || []); })
+      .catch(error => { if (!signal.aborted) setBrowseIndexerError(error.message); })
+      .finally(() => { if (!signal.aborted) setBrowseIndexerLoading(false); });
+    return () => controller.abort();
+  }, [activeTab, indexerListAttempt]);
 
   useEffect(() => {
-    if (browseIndexer === 'all' || !browseIndexerOptions.length) return;
-    if (!browseIndexerOptions.some((indexer) => String(indexer.id) === String(browseIndexer))) {
-      setBrowseIndexer('all');
+    if (browseIndexer === 'all' || browseIndexerLoading || browseIndexerError) return;
+    if (!browseIndexerOptions.some(indexer => String(indexer.id) === browseIndexer)) {
+      browse.reset();
     }
-  }, [browseIndexer, browseIndexerOptions]);
+  }, [browseIndexer, browseIndexerOptions, browseIndexerLoading, browseIndexerError]);
 
-  const selectedBrowseIndexerName = useMemo(() => {
-    if (browseIndexer === 'all') return 'All indexers';
-    return browseIndexerOptions.find((indexer) => String(indexer.id) === String(browseIndexer))?.name || 'Selected indexer';
-  }, [browseIndexer, browseIndexerOptions]);
-
-  const filteredBrowseRows = useMemo(() => {
-    const rows = browseRows.filter((movie) => {
-      if (browseResolution !== 'all' && !movie.variants.some((variant) => (variant.resolution || 'Unknown') === browseResolution)) return false;
-      if (browseIndexer !== 'all' && selectedBrowseIndexerName !== 'Selected indexer' && !movie.variants.some((variant) => variant.indexer === selectedBrowseIndexerName)) return false;
-      return true;
-    });
-    const sorted = [...rows];
-    sorted.sort((a, b) => {
-      if (browseSort === 'title-asc') return String(a.title || '').localeCompare(String(b.title || ''));
-      if (browseSort === 'year-desc') return String(b.year || '').localeCompare(String(a.year || ''));
-      if (browseSort === 'quality-desc') return resolutionRank(b.best_resolution) - resolutionRank(a.best_resolution) || b.best_seeders - a.best_seeders;
-      return b.best_seeders - a.best_seeders;
-    });
-    return sorted;
-  }, [browseRows, browseResolution, browseIndexer, browseSort, selectedBrowseIndexerName]);
+  const indexerChoices = useMemo(() => [
+    { id: 'all', name: 'All indexers', icon: LayoutGrid },
+    ...browseIndexerOptions.map(indexer => ({
+      id: String(indexer.id), name: indexer.name, logo: indexerLogos[indexer.name.toLowerCase()]
+    }))
+  ], [browseIndexerOptions]);
+  const selectedBrowseIndexerName = indexerChoices.find(choice => choice.id === browseIndexer)?.name || 'Selected indexer';
 
   const filteredDiscoverResults = useMemo(() => {
     if (discoverContext?.type === 'related' && discoverOwnershipFilter !== 'all') {
@@ -2087,7 +2030,7 @@ export default function DiscoverWorkspace({
 
   const tabs = [
     { id: 'explore', label: 'Movies', icon: Compass },
-    { id: 'browse', label: 'Browse Indexers', icon: Radio },
+    { id: 'browse', label: 'Browse Providers', icon: Radio },
     { id: 'pick', label: 'Pick My Movie', icon: Bot }
   ];
 
@@ -2306,7 +2249,7 @@ export default function DiscoverWorkspace({
               rows={3}
             />
             {!ai.config ? <p className="discover-inline-status" role={ai.error ? 'alert' : 'status'}>
-              {ai.error ? <>Couldn’t load AI settings. <a href="/settings">Open Settings to retry.</a></> : 'Loading AI settings…'}
+              {ai.error ? <>Couldnâ€™t load AI settings. <a href="/settings">Open Settings to retry.</a></> : 'Loading AI settingsâ€¦'}
             </p> : !ai.feature('F1')?.ready && <p className="discover-inline-status discover-inline-error" role="alert">
               Finish setting up {ai.provider === 'chatgpt' ? 'ChatGPT' : 'Ollama'} in <a href="/settings">AI Settings</a>.
             </p>}
@@ -2336,7 +2279,7 @@ export default function DiscoverWorkspace({
             {discoverContext.sourceLimit && <span className="discover-related-limit" role="status">
               Browse limit: up to {formatCount(discoverContext.sourceLimit)} per source.
               {relatedTotal != null ? ` Total: ${formatCount(relatedTotal)} movies.` : ''}
-              {relatedSummary.key === relationshipSummaryKey(discoverContext) && relatedSummary.loading && relatedTotal == null ? ' Counting total…' : ''}
+              {relatedSummary.key === relationshipSummaryKey(discoverContext) && relatedSummary.loading && relatedTotal == null ? ' Counting totalâ€¦' : ''}
               {relatedSummary.key === relationshipSummaryKey(discoverContext) && relatedSummary.error && relatedTotal == null ? ` ${relatedSummary.error}` : ''}
             </span>}
             {relatedSummary.key === relationshipSummaryKey(discoverContext) && relatedSummary.error && relatedTotal == null
@@ -2378,28 +2321,24 @@ export default function DiscoverWorkspace({
               <option value="480p">480p</option>
               <option value="Unknown">Unknown</option>
             </Select>
-            <Select aria-label="Indexer source" value={browseIndexer} onChange={(event) => setBrowseIndexer(event.target.value)}>
-              <option value="all">All indexers</option>
-              {browseIndexerOptions.map((indexer) => <option key={indexer.id} value={indexer.id}>{indexer.name}</option>)}
-            </Select>
             <Select aria-label="Sort indexer results" value={browseSort} onChange={(event) => setBrowseSort(event.target.value)}>
               <option value="seeders-desc">Seeders most</option>
+              <option value="posted-desc">Recently posted</option>
               <option value="quality-desc">Quality best</option>
               <option value="year-desc">Year newest</option>
               <option value="title-asc">Title A-Z</option>
             </Select>
 
-            <Button type="button"  onClick={() => loadBrowse({ query: '' })} disabled={browseLoading}>
+            <Button type="button"  onClick={() => loadBrowse({ query: '', force: true })} disabled={browseLoading}>
               {browseLoading && browseMode === 'latest' ? <Loader2 size={15} className="spin" /> : <Radio size={15} />} Load latest
             </Button>
             <span className="discover-count">
-              <span className="discover-filter-label">Indexer source</span>
-              {browseMode === 'search' && browseQuery.trim() ? `Search: ${browseQuery.trim()} / ${selectedBrowseIndexerName} - ` : browseMode === 'latest' ? `Latest / ${selectedBrowseIndexerName} - ` : ''}
+              {browseMode === 'search' ? `Search: ${browse.view.query} / ${selectedBrowseIndexerName} - ` : browseMode === 'latest' ? `Latest / ${selectedBrowseIndexerName} - ` : ''}
               {formatCount(filteredBrowseRows.length)} movies
               {browseHiddenCount > 0 ? `, ${formatCount(browseHiddenCount)} without TMDB details` : ''}
               {browseIndexerLoading ? ', loading sources' : ''}
             </span>
-            <Button type="button"  onClick={() => loadBrowse({ query: browseMode === 'latest' ? '' : browseQuery })} disabled={browseLoading || (!browseQuery.trim() && browseMode !== 'latest' && !browseHasLoaded)}>
+            <Button type="button"  onClick={() => loadBrowse({ query: browse.view.query, force: true })} disabled={browseLoading || (!browseQuery.trim() && browseMode !== 'latest' && !browseHasLoaded)}>
               {browseLoading ? <Loader2 size={15} className="spin" /> : <RefreshCcw size={15} />} Refresh
             </Button>
           </div>)}</>;
@@ -2430,10 +2369,28 @@ export default function DiscoverWorkspace({
         })}
       </SectionTabs>}>
 
-      <WorkspaceControls key={activeTab} autoCollapseKey={expandedMovieKey} expanded={Boolean(controlsExpandedByTab[activeTab])} onExpandedChange={expanded => setControlsExpandedByTab(current => ({ ...current, [activeTab]: expanded }))} search={searchControls} filters={filterControls} selection={selectionControls} loadedCount={loadedCount} selectedCount={selectedDiscoverMovies.length}
-        summary={activeTab === 'explore' && discoverSearchKind === 'movies' ? additionalFilterSummary.join(' · ') : undefined}
-        notice={activeTab === 'explore' ? discoverSearchKind === 'movies' && !discoverYearDraft.ready && <span id={`${filterNoticeId}-error`} className="year-draft-error" role={discoverYearDraft.error ? 'alert' : 'status'}>{discoverYearDraft.error || 'Complete the year range to refresh results.'}</span> : activeTab === 'pick' && pickSource !== 'chatgpt' && (pickError || pickLoading) ? <span role={pickError ? 'alert' : 'status'}>{pickError || 'Finding recommendations…'}</span> : null}/>
+      {activeTab === 'browse' && <SectionTabs variant="inline" role="tablist" aria-label="Provider types">
+        <SectionTab type="button" role="tab" active aria-selected="true"><Layers size={16}/> Indexers</SectionTab>
+        <SectionTab type="button" role="tab" disabled aria-selected="false"><LockKeyhole size={14}/> Streaming Services</SectionTab>
+      </SectionTabs>}
+      <WorkspaceControls key={activeTab} autoCollapseKey={expandedMovieKey} expanded={Boolean(controlsExpandedByTab[activeTab])} onExpandedChange={expanded => setControlsExpandedByTab(current => ({ ...current, [activeTab]: expanded }))} search={searchControls} filters={filterControls} selection={selectionControls} loadedCount={activeTab === 'browse' && feedSummary ? null : loadedCount} selectedCount={selectedDiscoverMovies.length}
+        summary={activeTab === 'browse' ? feedSummary : activeTab === 'explore' && discoverSearchKind === 'movies' ? additionalFilterSummary.join(' · ') : undefined}
+        actions={activeTab === 'browse' && browse.view.pending && <Button type="button" size="compact" onClick={browse.reveal}>
+          {browse.newCount ? `Show ${browse.newCount} new movie${browse.newCount === 1 ? '' : 's'}` : 'Show updated releases'}
+        </Button>}
+        notice={activeTab === 'explore' ? discoverSearchKind === 'movies' && !discoverYearDraft.ready && <span id={`${filterNoticeId}-error`} className="year-draft-error" role={discoverYearDraft.error ? 'alert' : 'status'}>{discoverYearDraft.error || 'Complete the year range to refresh results.'}</span> : activeTab === 'pick' && pickSource !== 'chatgpt' && (pickError || pickLoading) ? <span role={pickError ? 'alert' : 'status'}>{pickError || 'Finding recommendationsâ€¦'}</span> : null}/>
       </WorkspaceChrome>
+
+      {activeTab === 'browse' && <IconChoicePicker label="Indexer picker" groupLabel="Configured indexers"
+        prompt="Choose an indexer" expanded={pickerExpanded} onExpandedChange={setPickerExpanded}
+        options={indexerChoices} selectedId={browseHasLoaded ? browseIndexer : null}
+        onChoose={source => loadBrowse({ source, query: '' })}>
+        {browseIndexerLoading && !browseIndexerOptions.length && <WorkspaceEmptyState size="compact" role="status" title="Loading indexers…"/>}
+        {browseIndexerError && <WorkspaceEmptyState size="compact" role="alert" title="Could not load indexers."
+          description={browseIndexerError} actions={<Button type="button" size="compact" onClick={() => setIndexerListAttempt(attempt => attempt + 1)}>Retry</Button>}/>}
+        {!browseIndexerLoading && !browseIndexerError && !browseIndexerOptions.length &&
+          <WorkspaceEmptyState size="compact" title="No enabled indexers." description="Configure an enabled indexer in Prowlarr."/>}
+      </IconChoicePicker>}
 
       {activeTab === 'explore' && (
         <section className="discover-panel">
@@ -2553,16 +2510,20 @@ export default function DiscoverWorkspace({
         <section className="discover-panel">
 
 
+          {browseHasLoaded && <h2 className="browse-results-heading">
+            {browseMode === 'latest' ? `Latest from ${browseIndexer === 'all' ? 'all indexers' : selectedBrowseIndexerName}` : `Search results from ${selectedBrowseIndexerName}`}
+          </h2>}
+          {browseError && browse.view.shown && <WorkspaceEmptyState size="compact" role="alert"
+            title="Refresh failed. Showing the last successful results." description={browseError}
+            actions={<Button type="button" size="compact" onClick={() => loadBrowse({ query: browse.view.query, force: true })}>Retry</Button>}/>}
           {!browseHasLoaded && !browseLoading ? (
-            <WorkspaceEmptyState size="regular" className="discover-empty">
-              <strong>Search indexers by movie title.</strong>
-              <span>Choose an indexer source, use the top search for a targeted search, or click Load latest for a broad Prowlarr browse that may take longer.</span>
-            </WorkspaceEmptyState>
+            <WorkspaceEmptyState size="regular" className="discover-empty" title="Choose an indexer to see its latest movies."/>
           ) : (
             <DiscoverResultGrid
-              error={browseError}
-              loading={browseLoading && !browseRows.length}
-              emptyText={browseMode === 'latest' ? `Latest feed for ${selectedBrowseIndexerName} timed out or returned no movies. Try a title search or switch source.` : `No ${selectedBrowseIndexerName} movies found for this search. Switch to All indexers to search every source.`}
+              gridRef={browse.gridRef}
+              error={browse.view.shown ? '' : browseError}
+              loading={browseLoading && !browse.view.shown}
+              emptyText={browseMode === 'latest' ? `No matching movies in the latest results from ${selectedBrowseIndexerName}.` : `No ${selectedBrowseIndexerName} movies found for this search. Switch to All indexers to search every source.`}
               className="discover-indexer-grid"
             >
               {filteredBrowseRows.map((movie) => {
@@ -2846,6 +2807,7 @@ function IndexerMovieCard({
       mutedChips={[
         selectedVariant.resolution || movie.best_resolution,
         selectedVariant.indexer,
+        movie.posted_at ? `Posted ${new Date(movie.posted_at).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : '',
         owned ? getCompactQualityLabel(ownedItem) : ''
       ]}
       statusLabel={owned ? (lowQuality ? 'Upgrade candidate' : '') : `${formatCount(selectedVariant.seeders)} seeders`}

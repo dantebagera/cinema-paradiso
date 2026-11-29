@@ -31,11 +31,14 @@ def parse_result(response, skill, *, scope_fixed=False):
 
 
 class JobCancellation:
-    def __init__(self, store, job_id):
+    def __init__(self, store, job_id, *, deadline=None):
         self.store, self.job_id = store, job_id
+        self.deadline = deadline
         self._checked, self._cancelled = 0, False
 
     def is_set(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return True
         if time.monotonic() - self._checked >= 0.25:
             self._cancelled = self.store.is_cancelled(self.job_id)
             self._checked = time.monotonic()

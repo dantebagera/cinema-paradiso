@@ -10,6 +10,16 @@ export function createIPTVPlaybackCoordinator(api) {
   async function dispose(playback) {
     if (!playback?.token) return;
     pendingStops.add(playback);
+    if (playback.flushHistory) {
+      let timer;
+      try {
+        await Promise.race([playback.flushHistory(), new Promise(resolve => { timer = setTimeout(resolve, 1200); })]);
+      } catch {
+        // The previous successful checkpoint survives a failed close write.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     try {
       await api.stopPlayback(playback.provider_id, playback.token);
     } catch {
@@ -40,14 +50,17 @@ export function createIPTVPlaybackCoordinator(api) {
     await stopRetained();
   }
 
-  async function start(owner, providerId, payload, history = {}) {
+  async function start(owner, providerId, payload, prepared = null) {
     const request = ++generation;
     publish({ owner, playback: null, loading: true, error: '' });
     try {
       await stopRetained();
-      if (request !== generation) return null;
-      const result = await api.startPlayback(providerId, payload);
-      const playback = { ...result, ...payload, ...history, provider_id: providerId };
+      if (request !== generation) {
+        if (prepared) await dispose({ ...prepared, provider_id: providerId });
+        return null;
+      }
+      const result = prepared || await api.startPlayback(providerId, payload);
+      const playback = { ...payload, ...result, provider_id: providerId };
       if (request !== generation) {
         await dispose(playback);
         return null;
@@ -62,7 +75,9 @@ export function createIPTVPlaybackCoordinator(api) {
   }
 
   return {
-    start, stop, stopActive, state: () => current,
+    start: (owner, providerId, payload) => start(owner, providerId, payload),
+    adopt: (owner, playback) => start(owner, playback.provider_id, playback, playback),
+    stop, stopActive, state: () => current,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
 }

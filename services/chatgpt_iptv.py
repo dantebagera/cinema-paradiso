@@ -4,19 +4,20 @@ import json
 import time
 from collections import Counter
 
-from services.ai_jobs import AIJobError, AUTOMATIC_CATEGORY_SCOPE, bulk_catalog_generation
+from services.ai_jobs import AIJobError, AUTOMATIC_CATEGORY_SCOPE, BULK_RETRY_SCOPES, bulk_catalog_generation
 from services.ai_provider import AISelection, AIProviderError
 from services.chatgpt_recommendations import JobCancellation
 from services.chatgpt_skills import (
     IPTV_BULK_INSTRUCTIONS, IPTV_BULK_PROTOCOL_HASH, IPTV_BULK_ROW_SCHEMA, IPTV_RECOVERY_BATCH,
+    IPTV_INTERPRETATION_INSTRUCTIONS, IPTV_INTERPRETATION_PROTOCOL_HASH,
     IPTV_RECOVERY_CHARACTERS, IPTV_RECOVERY_INSTRUCTIONS, IPTV_RECOVERY_PROTOCOL_HASH,
-    IPTV_RECOVERY_ROW_SCHEMA, load, validate_schema,
+    IPTV_RECOVERY_ROW_SCHEMA, IPTV_RETRY_INSTRUCTIONS, IPTV_RETRY_PROTOCOL_HASH, load, validate_schema,
 )
 from services.chatgpt_tools import model_safe
 from services.chatgpt_transport import ChatGPTError
 from services.iptv_movie_classifier import build_ollama_classification_payload, validate_classification_result
 from services.iptv_movie_store import IPTVSelectionError
-from services.iptv_tmdb import IPTVTMDBError
+from services.iptv_tmdb import IPTVTMDBError, proposal_candidates
 
 
 BULK_FIRST_BATCH = 100
@@ -83,12 +84,32 @@ def _recovery_decisions(text, submitted):
     return valid
 
 
-def _bulk_input(index, source):
+def _bulk_input(index, source, *, retry=False, saved=None, details=False):
     row = {'id': str(index), 'title': model_safe(source['provider_title'][:240])}
     if source.get('provider_year'):
         row['year'] = source['provider_year']
     if source.get('playlist_name'):
         row['playlist'] = model_safe(source['playlist_name'][:100])
+    if details and source.get('detail_title'):
+        row['detail_title'] = model_safe(source['detail_title'][:240])
+    if details and source.get('detail_year'):
+        row['detail_year'] = source['detail_year']
+    if retry:
+        previous = (saved or {}).get('evidence', {}).get('interpretation') or {}
+        titles = [previous.get('title'), *previous.get('aliases', [])]
+        hints = list(dict.fromkeys(model_safe(title[:120]) for title in titles if title and title != row['title']))
+        if hints:
+            row['previous_titles'] = hints[:3]
+        native = {}
+        if not source.get('match_stale'):
+            try:
+                native = json.loads(source.get('match_evidence_json') or '{}')
+            except ValueError:
+                pass
+        candidates = proposal_candidates({'evidence': native}) or proposal_candidates(saved or {})
+        if candidates:
+            row['possible_titles'] = [{'title': model_safe(item['title'][:120]), 'year': item['year']}
+                                      for item in candidates[:3]]
     return row
 
 
@@ -159,10 +180,12 @@ class IPTVInference:
                          validate=validate, title_hints=True)
 
 
-def run_bulk_apply(store, service, job_id, apply, generation, authorize, shutting_down=lambda: False):
+def run_bulk_apply(store, service, job_id, apply, generation, authorize, shutting_down=lambda: False, *,
+                   enrichment_run_id=None):
     """Reconcile provider receipts before issuing any new catalog writes."""
     from services.ai_provider import AIProviderError
 
+    reauthorize_writes = bool(apply.get('automatic') or apply['scope'] in BULK_RETRY_SCOPES)
     while True:
         rows = store.bulk_apply_chunk(job_id, apply)
         state, reason = None, ''
@@ -193,16 +216,19 @@ def run_bulk_apply(store, service, job_id, apply, generation, authorize, shuttin
         with store.bulk_apply_stop_reader(job_id, apply['id']) as stopping:
             kind = 'classification' if apply['scope'] == AUTOMATIC_CATEGORY_SCOPE else 'match'
             report = service.apply_bulk_proposals(rows, kind, generation, operation_id=apply['id'],
+                **({'enrichment_run_id': enrichment_run_id} if enrichment_run_id else {}),
                 stop_requested=lambda: bool(state) or shutting_down() or stopping() or bool(stop_job()) or
-                ((apply.get('automatic') or apply['scope'] == 'retry_failed') and not authorized_to_write()))
+                (reauthorize_writes and not authorized_to_write()))
             stopped = stopping()
         if shutting_down() and not state:
             state, reason = 'interrupted', 'CP stopped. Resume Apply to reconcile saved catalog writes.'
         if not state and report['halted'] == 'iptv_selection_changed':
             state, reason = 'stale', 'The provider catalog changed. Start a new scan for the remaining proposals.'
+        if report['halted'] == 'maintenance_run_revoked':
+            state, reason = 'stopped', 'Automatic Maintenance was stopped for this enrichment run.'
         if not state and (job_stop := stop_job()):
             state, reason = job_stop, 'The scan stopped before the next catalogue write.'
-        if not state and (apply.get('automatic') or apply['scope'] == 'retry_failed') and not authorized_to_write():
+        if not state and reauthorize_writes and not authorized_to_write():
             state, reason = 'interrupted', 'The ChatGPT account, configuration or IPTV title permission changed.'
         if not state and (report['halted'] == 'bulk_apply_stopped' or not rows or stopped):
             state = 'completed'  # The checkpoint transaction resolves a concurrent Stop to stopped.
@@ -232,7 +258,9 @@ class IPTVJob:
             if apply:
                 generation = bulk_catalog_generation(job)
                 try:
-                    run_bulk_apply(self.store, service, job_id, apply, generation, lambda: None)
+                    run_bulk_apply(self.store, service, job_id, apply, generation, lambda: None,
+                                   enrichment_run_id=None if job['cursor'].get('bulk_web_research', {}).get('state') == 'cancelled'
+                                   else job['request'].get('enrichment_run_id'))
                 except Exception:
                     self.store.checkpoint_bulk_apply(job_id, apply['id'], state='interrupted',
                         reason='Could not read all saved changes. Reconcile again to retry.')
@@ -261,6 +289,9 @@ class IPTVJob:
         job = self.store.snapshot(job_id)
         if job['state'] != 'queued':
             return job
+        web_active = job['cursor'].get('bulk_web_research', {}).get('active')
+        error_state = 'paused' if web_active else 'failed'
+        error_coverage = 'partial' if web_active else 'unknown'
         try:
             job = self.store.start_run(job_id, job['revision'])
             selection = AISelection(**job['selection'])
@@ -329,18 +360,120 @@ class IPTVJob:
         except AIJobError as error:
             if error.code in ('paused_budget', 'job_not_running', 'cancelled', 'stale_job_revision'):
                 return self.store.snapshot(job_id)
-            return self.store.finish(job_id, 'failed', message=error.code)
+            return self.store.finish(job_id, error_state, coverage=error_coverage, message=error.code)
         except (AIProviderError, ChatGPTError) as error:
-            return self.store.finish(job_id, 'failed', message=error.code)
+            return self.store.finish(job_id, error_state, coverage=error_coverage, message=error.code)
         except IPTVSelectionError as error:
-            return self.store.finish(job_id, 'failed', message=str(error))
+            return self.store.finish(job_id, error_state, coverage=error_coverage, message=str(error))
         except Exception:
+            if web_active:
+                return self.store.finish(job_id, 'interrupted', coverage='partial',
+                    message='Web research stopped. Resume to continue from the saved listing.')
             return self.store.finish(job_id, 'failed', message='iptv_preview_failed')
+
+    def _research_next(self, job, selection, service, transport, cancel, authorize, stage, checkpoint):
+        """Research one pinned listing, then independently verify before replacing its saved result."""
+        from services.iptv_web_research import research_title
+
+        job_id = job['id']
+        generation = bulk_catalog_generation(job)
+        phase = job['cursor']['bulk_web_research']
+        key = phase['keys'][phase['processed']]
+        saved = self.store.bulk_proposals(job_id, [key])[0]
+        fields = ('source_revision', 'match_revision', 'classification_revision')
+
+        def current_source(revisions=None):
+            source = service.store.bulk_sources([key], generation).get(key)
+            if source and service.web_research_eligible(source, saved):
+                if revisions is None or [source[field] for field in fields] == revisions:
+                    return source
+            return None
+
+        def settle(result, *, skipped=False):
+            phase.pop('pending', None)
+            phase['processed'] += 1
+            phase['verified'] += int(result['outcome'] == 'verified')
+            phase['skipped'] += int(skipped)
+            checkpoint([result], web_work=phase)
+
+        def unresolved(reason, *, skipped=False):
+            pending = phase.get('pending', {})
+            evidence = dict(saved['evidence'])
+            research = dict(pending.get('answer') or {})
+            research.update(kind='unknown', reason=reason, verification=[], prior_reason=saved.get('review_reason', ''))
+            research.setdefault('candidates', [])
+            research.setdefault('sources', [])
+            evidence['web_research'] = research
+            settle({**saved, 'review_reason': reason, 'warnings': [reason], 'evidence': evidence}, skipped=skipped)
+
+        authorize()
+        pending = phase.get('pending', {})
+        source = current_source(pending.get('revisions'))
+        if not source:
+            unresolved('The listing changed or is no longer eligible for web research.', skipped=True)
+            return
+        revisions = [source[field] for field in fields]
+        if pending and 'answer' not in pending:
+            unresolved('The previous request ended without a saved answer.')
+            return
+        if not pending:
+            stage('web_research')
+
+            def admit():
+                authorize()
+                if not current_source(revisions):
+                    raise AIJobError('web_research_source_changed')
+                self.store.checkpoint_web_request(job_id, key, revisions)
+                phase['pending'] = {'key': key, 'revisions': revisions}
+                phase['requests'] += 1
+
+            try:
+                answer = research_title(transport, selection, service.web_research_evidence(source, saved),
+                    cancel=cancel, admit_request=admit)
+            except AIJobError as error:
+                if error.code != 'web_research_source_changed':
+                    raise
+                unresolved('The listing changed before the web request was sent.', skipped=True)
+                return
+            except ChatGPTError as error:
+                if error.code == 'cancelled' and cancel.is_set():
+                    raise AIJobError('job_not_running') from None
+                reason = {'web_search_unavailable': 'The selected ChatGPT model or account cannot use web search.',
+                          'web_search_unverified': 'The web search or its cited movie identity could not be verified.',
+                          'invalid_research_result': 'The web search returned an unusable answer.'}.get(error.code)
+                if error.code in _USAGE_LIMITS:
+                    reason = 'ChatGPT plan usage is exhausted.'
+                reason = reason or 'The ChatGPT web request failed (' + error.code + ').'
+                admitted = bool(phase.get('pending'))
+                if admitted:
+                    unresolved(reason)
+                if not admitted or error.code not in ('web_search_unverified', 'invalid_research_result'):
+                    return self.store.finish(job_id, 'paused', coverage='partial', message=reason)
+                return
+            self.store.checkpoint_web_request(job_id, key, revisions, answer=answer)
+            phase['pending']['answer'] = answer
+        authorize()
+        stage('web_verifying')
+        source = current_source(revisions)
+        if source:
+            try:
+                result = service.web_research_proposal(source, saved, phase['pending']['answer'], service.bulk_tmdb_client())
+            except IPTVTMDBError:
+                return self.store.finish(job_id, 'paused', coverage='partial',
+                    message='TMDB could not verify the saved web answer. Resume to retry verification.')
+            authorize()
+            if current_source(revisions):
+                settle(result)
+                return
+        unresolved('The listing changed before the web answer could be verified.', skipped=True)
 
     def _run_bulk(self, job, selection, service, cancel):
         job_id = job['id']
         work = job['cursor'].get('bulk_work', {'offset': 0, 'pending': [], 'answers': {}, 'throttles': 0})
-        keys = self.store.bulk_work_sources(job)
+        web = job['cursor'].get('bulk_web_research', {})
+        web_active = web.get('active')
+        enrichment_run_id = None if web_active else job['request'].get('enrichment_run_id')
+        keys = [] if web_active else self.store.bulk_work_sources(job)
         generation = bulk_catalog_generation(job)
         recovery_protocol = job['request'].get('bulk_recovery_protocol_hash')
         automatic = job['request'].get('bulk_auto_apply', False)
@@ -352,12 +485,25 @@ class IPTVJob:
             proposal_options['auto_classify'] = True
             revision_fields += ('classification_revision',)
         pinned_bulk = automatic or bool(recovery_protocol)
+        protocol = job['request'].get('bulk_protocol_hash', IPTV_BULK_PROTOCOL_HASH)
+        group_titles = protocol == IPTV_INTERPRETATION_PROTOCOL_HASH
+        reuse_evidence = automatic and (group_titles or protocol == IPTV_RETRY_PROTOCOL_HASH)
+        if group_titles:
+            proposal_options['interpret_uncertain'] = True
+            revision_fields = ('source_revision', 'match_revision', 'classification_revision')
+        def prior_evidence(sources):
+            if not reuse_evidence or not sources:
+                return {}
+            saved = self.store.latest_bulk_review_evidence(selection.account_id, selection.domain_id,
+                                                          list(sources), for_retry=True)
+            return {key: service.current_bulk_retry_evidence(source, saved.get(key))
+                    for key, source in sources.items()}
         # Only saved jobs launched with the recovery protocol can reach that stage.
         recovery = work.setdefault('recovery', {'version': 1, 'pending': [], 'in_flight': [],
                                    'admitted': 0, 'requests': 0, 'completed': 0}) if recovery_protocol else None
         batch_size = job['request'].get('titles_per_request', BULK_FIRST_BATCH)
         recheck = job['cursor'].get('bulk_search_recheck')
-        transport = None if recheck else self.transport_factory(selection, job_id)
+        transport = None if recheck and not web_active else self.transport_factory(selection, job_id)
         report = self.store.progress_reporter(job_id)
         client = None
         next_control_check = 0
@@ -371,6 +517,8 @@ class IPTVJob:
                 raise AIJobError('job_not_running')
             if pausing:
                 raise AIJobError('bulk_pause_requested')
+            if enrichment_run_id and not service.store.maintenance_run_authorized(enrichment_run_id):
+                raise AIJobError('maintenance_run_revoked')
 
         def should_yield():
             nonlocal next_control_check
@@ -387,13 +535,14 @@ class IPTVJob:
             if not service.store.bulk_selection_current(generation):
                 raise IPTVSelectionError('iptv_selection_changed', 'The provider catalog changed. Start a new review.')
 
-        def checkpoint(rows=(), *, replace=False, settle_cancelled=False, check_generation=True, recheck_work=None):
+        def checkpoint(rows=(), *, replace=False, settle_cancelled=False, check_generation=True, recheck_work=None,
+                       web_work=None):
             nonlocal apply_due
             if check_generation and not service.store.bulk_selection_current(generation):
                 raise IPTVSelectionError('iptv_selection_changed', 'The provider catalog changed. Start a new review.')
             self.store.add_results(job_id, [{'domain': 'iptv', 'identity': row['source_key'], 'card': row}
                                             for row in rows], bulk_work=work, replace_bulk_results=replace,
-                                   settle_cancelled=settle_cancelled, recheck_work=recheck_work)
+                                   settle_cancelled=settle_cancelled, recheck_work=recheck_work, web_work=web_work)
             apply_due = apply_due or any(row.get('bulk_automatic') or row.get('classification_automatic') for row in rows)
 
         def stage(phase):
@@ -409,7 +558,8 @@ class IPTVJob:
                 stage('applying_categories' if apply['scope'] == AUTOMATIC_CATEGORY_SCOPE else 'applying_verified')
                 def apply_work(shutdown):
                     return run_bulk_apply(self.store, service, job_id, apply, generation,
-                                          lambda: self.check_bulk_binding(selection), shutdown)
+                                          lambda: self.check_bulk_binding(selection), shutdown,
+                                          enrichment_run_id=enrichment_run_id)
                 try:
                     if self.dispatch_apply:
                         future = self.dispatch_apply(job_id, apply['id'], apply_work)
@@ -591,21 +741,43 @@ class IPTVJob:
             return {'source_key': key, 'proposal_id': key, 'outcome': 'failed', 'category': 'unclassified',
                     'review_reason': 'This source is no longer available.', 'warnings': ['Source unavailable.']}
 
+        def read_sources(source_keys):
+            return service.store.bulk_sources(source_keys, generation,
+                **({'enrichment_run_id': enrichment_run_id} if enrichment_run_id else {}))
+
+        def changed_source(key, source):
+            reason = 'The listing changed or is no longer eligible. Review it again using the current provider data.'
+            return {'source_key': key, 'proposal_id': key, 'outcome': 'review', 'category': source['category'],
+                    'provider_title': source['provider_title'], 'provider_year': source['provider_year'],
+                    'review_reason': reason, 'warnings': [reason]}
+
         def verify_interpretation(key, source, answer):
             if not source:
                 return unavailable(key)
-            if auto_classify and answer is not None:
-                if [source[field] for field in revision_fields] != answer['revisions']:
-                    reason = 'The listing changed after title interpretation. Review it again using the current provider data.'
-                    return {'source_key': key, 'proposal_id': key, 'outcome': 'review',
-                            'category': source['category'], 'provider_title': source['provider_title'],
-                            'provider_year': source['provider_year'], 'review_reason': reason, 'warnings': [reason]}
+            if not source.get('handoff_evidence_current', True):
+                return changed_source(key, source)
+            group_receipt = {}
+            if (group_titles or auto_classify) and answer is not None:
+                revisions = [source[field] for field in revision_fields]
+                if revisions != answer['revisions']:
+                    # A sync can refresh artwork or ordering. The provider snapshot
+                    # compared all pinned identity facts and both decision revisions.
+                    if not (group_titles and source.get('handoff_evidence_current') and
+                            revisions[1:] == answer['revisions'][1:] and
+                            service.bulk_interpretation_group(source) == answer['group']):
+                        return changed_source(key, source)
+                if group_titles:
+                    group_receipt = {'interpretation_group': answer['group'],
+                                     'interpretation_source_key': answer['representative']}
                 answer = answer['interpretation']
-            return service.bulk_source_proposal(source, client, interpretation=answer,
-                                                interpreted=True, **proposal_options)
+            proposal = service.bulk_source_proposal(source, client, interpretation=answer,
+                                                    interpreted=True, **proposal_options)
+            if group_receipt:
+                proposal['evidence'].update(group_receipt)
+            return proposal
 
         try:
-            if job['request'].get('bulk_protocol_hash', IPTV_BULK_PROTOCOL_HASH) != IPTV_BULK_PROTOCOL_HASH:
+            if protocol not in (IPTV_BULK_PROTOCOL_HASH, IPTV_RETRY_PROTOCOL_HASH, IPTV_INTERPRETATION_PROTOCOL_HASH):
                 raise AIJobError('bulk_protocol_changed')
             if recovery_protocol and recovery_protocol != IPTV_RECOVERY_PROTOCOL_HASH:
                 raise AIJobError('bulk_recovery_protocol_changed')
@@ -613,17 +785,29 @@ class IPTVJob:
                 self.check_bulk_binding(selection)
             while True:
                 apply_pending()
+                if web_active:
+                    if web['processed'] == len(web['keys']):
+                        admit_request()
+                        return self.store.finish(job_id, 'completed', coverage='complete',
+                            output={'provider_id': selection.domain_id, 'review_required': True, 'kind': 'bulk'})
+                    stopped = self._research_next(job, selection, service, transport, cancel, admit_request, stage, checkpoint)
+                    if stopped is not None:
+                        return stopped
+                    continue
                 if recheck and recheck['processed'] < len(recheck['keys']):
                     admit_request()
                     stage('rechecking_search')
                     if client is None or recheck['processed'] % batch_size == 0:
                         client = service.bulk_tmdb_client()
                     chunk = recheck['keys'][recheck['processed']:recheck['processed'] + BULK_CHECKPOINT_ROWS]
-                    sources = service.store.bulk_sources(chunk, generation)
+                    sources = read_sources(chunk)
                     saved = {row['source_key']: row for row in self.store.bulk_proposals(job_id, chunk)}
                     for key in chunk:
                         check()
-                        proposal = service.recheck_bulk_search(sources.get(key), saved[key], client)
+                        source = sources.get(key)
+                        proposal = service.recheck_bulk_search(source if source and source.get(
+                            'handoff_evidence_current', True) else None, saved[key], client,
+                            **({'interpret_uncertain': True} if group_titles else {}))
                         if proposal and proposal['outcome'] == 'failed':
                             return self.store.finish(job_id, 'paused', coverage='partial',
                                 message='TMDB could not finish the lookup. Resume to retry this listing.')
@@ -657,7 +841,7 @@ class IPTVJob:
                     if client is None:
                         client = service.bulk_tmdb_client()
                     indices = list(work['answers'])[:BULK_CHECKPOINT_ROWS]
-                    rows = service.store.bulk_sources([keys[int(index)] for index in indices], generation)
+                    rows = read_sources([keys[int(index)] for index in indices])
                     results = []
                     flush_at = time.monotonic() + 3
                     for index in indices:
@@ -689,7 +873,8 @@ class IPTVJob:
                     if stop <= start:
                         stop = min(start + batch_size, len(keys))
                         work['window_end'] = stop
-                    rows = service.store.bulk_sources(keys[start:stop], generation)
+                    rows = read_sources(keys[start:stop])
+                    prior = prior_evidence(rows)
                     results = []
                     flush_at = time.monotonic() + 3
                     for index in range(start, stop):
@@ -697,14 +882,25 @@ class IPTVJob:
                             break
                         key = keys[index]
                         source = rows.get(key)
-                        row = (service.bulk_source_proposal(source, client,
-                            **proposal_options) if source else unavailable(key))
+                        if not source:
+                            row = unavailable(key)
+                        elif not source.get('handoff_evidence_current', True):
+                            row = changed_source(key, source)
+                        else:
+                            row = service.bulk_source_proposal(source, client, **proposal_options)
+                        saved = prior.get(key) or {}
+                        if row is None and saved.get('_can_recheck'):
+                            checked = service.recheck_bulk_search(source, saved, client,
+                                **({'interpret_uncertain': True} if group_titles else {}))
+                            if checked and checked['outcome'] in ('verified', 'failed'):
+                                row = checked
+                                row['evidence']['used_saved_search'] = True
                         if row is None:
                             work['pending'].append([index, 0])
                         else:
                             results.append(row)
                         work['offset'] = index + 1
-                        if results and (len(results) >= BULK_CHECKPOINT_ROWS or time.monotonic() >= flush_at):
+                        if index + 1 < stop and (len(results) >= BULK_CHECKPOINT_ROWS or time.monotonic() >= flush_at):
                             checkpoint(results)
                             results = []
                             flush_at = time.monotonic() + 3
@@ -717,26 +913,41 @@ class IPTVJob:
                         output={'provider_id': selection.domain_id, 'review_required': True, 'kind': 'bulk'})
                 else:
                     stage('interpreting')
-                    admit_request()
                     if client is None:
                         client = service.bulk_tmdb_client()
                     attempts = work['pending'][0][1]
-                    size = min(BULK_REPAIR_BATCH, batch_size) if attempts else batch_size
+                    size = min(BULK_REPAIR_BATCH, batch_size) if attempts and not group_titles else batch_size
                     batch = []
                     for index, attempt in work['pending'][:size]:
                         if attempt != attempts:
                             break
                         batch.append(index)
-                    rows = service.store.bulk_sources([keys[index] for index in batch], generation)
+                    rows = read_sources([keys[index] for index in batch])
                     if automatic:
-                        rows = {key: row for key, row in rows.items() if service.bulk_inference_eligible(row)}
-                    submitted = [_bulk_input(index, rows[keys[index]]) for index in batch if keys[index] in rows]
+                        rows = {key: row for key, row in rows.items() if row.get('handoff_evidence_current', True)
+                                and service.bulk_inference_eligible(row)}
+                    prior = prior_evidence(rows)
+                    groups = {index: (service.bulk_interpretation_group(rows[keys[index]]) if group_titles else index)
+                              for index in batch if keys[index] in rows}
+                    receipts = self.store.bulk_group_interpretations(job, groups.values()) if group_titles else {}
+                    representatives = {}
+                    for index, group in groups.items():
+                        if group not in receipts:
+                            representatives.setdefault(group, index)
+                    if attempts and len(representatives) > BULK_REPAIR_BATCH:
+                        representatives = dict(list(representatives.items())[:BULK_REPAIR_BATCH])
+                        batch = [index for index in batch if index not in groups or groups[index] in receipts
+                                 or groups[index] in representatives]
+                        rows = {keys[index]: rows[keys[index]] for index in batch if keys[index] in rows}
+                    submitted = [_bulk_input(index, rows[keys[index]], retry=reuse_evidence, saved=prior.get(keys[index]),
+                                             details=group_titles) for index in representatives.values()]
 
                     def admit_first_pass():
                         admit_request()
                         if automatic:
-                            latest = service.store.bulk_sources(list(rows), generation)
-                            if any(key not in latest or not service.bulk_inference_eligible(latest[key]) or
+                            latest = read_sources(list(rows))
+                            if any(key not in latest or not latest[key].get('handoff_evidence_current', True) or
+                                   not service.bulk_inference_eligible(latest[key]) or
                                    any(latest[key][field] != source[field]
                                         for field in revision_fields)
                                    for key, source in rows.items()):
@@ -745,7 +956,11 @@ class IPTVJob:
                     valid = {}
                     try:
                         if submitted:
-                            response = transport.run(selection, instructions=IPTV_BULK_INSTRUCTIONS,
+                            admit_request()
+                            has_hints = any('previous_titles' in row or 'possible_titles' in row for row in submitted)
+                            instructions = (IPTV_INTERPRETATION_INSTRUCTIONS if group_titles else
+                                            IPTV_RETRY_INSTRUCTIONS if has_hints else IPTV_BULK_INSTRUCTIONS)
+                            response = transport.run(selection, instructions=instructions,
                                 input_items=[{'role': 'user', 'content': json.dumps({'rows': submitted},
                                     ensure_ascii=False, separators=(',', ':'))}],
                                 tools=[], cancel=cancel, recover_completed_text=True, admit_request=admit_first_pass)
@@ -777,20 +992,35 @@ class IPTVJob:
                         if error.code not in _INVALID_REPLIES:
                             raise
                     work['throttles'] = 0
-                    del work['pending'][:len(batch)]
+                    if group_titles and attempts:
+                        processed = set(batch)
+                        work['pending'] = [entry for entry in work['pending'] if entry[0] not in processed]
+                    else:
+                        del work['pending'][:len(batch)]
+                    for group, representative in representatives.items():
+                        identity = str(representative)
+                        if identity in valid or attempts >= BULK_REPAIRS:
+                            receipts[group] = valid.get(identity), keys[representative]
                     for index in batch:
                         identity = str(index)
-                        if identity in valid or attempts >= BULK_REPAIRS or keys[index] not in rows:
-                            answer = valid.get(identity)
-                            if auto_classify and answer is not None:
+                        if keys[index] not in rows:
+                            work['answers'][identity] = None
+                        elif groups[index] in receipts:
+                            answer, representative = receipts[groups[index]]
+                            if group_titles or (auto_classify and answer is not None):
                                 answer = {'interpretation': answer,
                                           'revisions': [rows[keys[index]][field] for field in revision_fields]}
+                                if group_titles:
+                                    answer.update(group=groups[index], representative=representative)
                             work['answers'][identity] = answer
                         else:
                             work['pending'].append([index, attempts + 1])
                     checkpoint()
                 check()
         except AIJobError as error:
+            if error.code == 'maintenance_run_revoked':
+                return self.store.finish(job_id, 'cancelled', coverage='partial',
+                    message='Automatic Maintenance was stopped for this enrichment run.')
             if error.code == 'bulk_pause_requested':
                 return self.store.finish(job_id, 'paused', coverage='partial', message='Paused by request.')
             if error.code == 'inference_busy':

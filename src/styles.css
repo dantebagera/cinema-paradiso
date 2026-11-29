@@ -4746,10 +4746,7 @@ kbd {
   background: linear-gradient(180deg, #121316f2, #0d0e10f5);
 }
 .workspace-controls-strip { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: var(--space-2) var(--controls-padding); min-height: 44px; }
-.workspace-controls-toggle { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; justify-content: space-between; gap: 12px; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: .86rem; font-weight: 800; text-align: left; cursor: pointer; }
 .workspace-controls-heading { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 8px; }
-.workspace-controls-toggle:hover, .workspace-controls-toggle[aria-expanded="true"] { color: var(--projector-gold); }
-.workspace-controls-toggle:focus-visible { outline: 2px solid var(--projector-gold); outline-offset: 3px; border-radius: var(--radius-ui); }
 .workspace-controls-summary { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px 16px; color: var(--text-muted); font-size: .78rem; }
 .workspace-controls-summary strong { color: var(--projector-gold); }
 .workspace-controls-strip:has(.workspace-controls-actions) .workspace-controls-summary { min-width: 0; flex-wrap: nowrap; gap: 8px; }
@@ -8887,3 +8884,5 @@ kbd {
 }
 
 .settings-policy-table { min-width: 0; overflow-x: auto; }
+
+.browse-results-heading { margin: 0; font-size: 1.02rem; }

@@ -24,6 +24,9 @@ class PlayerBridge final : public QObject
     Q_PROPERTY(QVariantMap windowState READ windowState NOTIFY preferencesChanged)
     Q_PROPERTY(QVariantMap queue READ queue NOTIFY queueChanged)
     Q_PROPERTY(bool autoplay READ autoplay NOTIFY queueChanged)
+    Q_PROPERTY(QString clockSize READ clockSize NOTIFY preferencesChanged)
+    Q_PROPERTY(QString clockFormat READ clockFormat NOTIFY preferencesChanged)
+    Q_PROPERTY(bool preferencesReady READ preferencesReady NOTIFY connectionStatusChanged)
     Q_PROPERTY(bool switching READ switching NOTIFY queueChanged)
     Q_PROPERTY(QString queueError READ queueError NOTIFY queueChanged)
     Q_PROPERTY(bool resumeDecisionPending READ resumeDecisionPending NOTIFY resumeChanged)
@@ -48,6 +51,9 @@ public:
     QVariantMap windowState() const;
     QVariantMap queue() const { return m_queue; }
     bool autoplay() const { return m_autoplay; }
+    QString clockSize() const { return m_clockSize; }
+    QString clockFormat() const { return m_clockFormat; }
+    bool preferencesReady() const { return m_loadAccepted; }
     bool switching() const { return m_switching; }
     QString queueError() const { return m_queueError; }
     bool resumeDecisionPending() const;
@@ -72,6 +78,8 @@ public:
     Q_INVOKABLE void chooseRestart();
     Q_INVOKABLE void selectQueueItem(int index, bool automatic = false);
     Q_INVOKABLE void setAutoplay(bool enabled);
+    Q_INVOKABLE void setClockSize(const QString &size);
+    Q_INVOKABLE void setClockFormat(const QString &format);
     Q_INVOKABLE void reportWindowState(int x, int y, int width, int height,
                                        const QString &screen, bool maximized,
                                        bool alwaysOnTop);
@@ -151,6 +159,8 @@ private:
     bool m_switching = false;
     bool m_mediaReady = false;
     bool m_autoplay = true;
+    QString m_clockSize = QStringLiteral("medium");
+    QString m_clockFormat = QStringLiteral("system");
     bool m_ended = false;
     QVariantMap m_queue;
     QString m_queueError;

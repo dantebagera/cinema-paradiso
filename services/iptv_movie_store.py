@@ -8,11 +8,12 @@ import threading
 import time
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .iptv_movie_classifier import CLASSIFIER_VERSION
-from .iptv_tmdb import MATCHER_VERSION, PARSER_VERSION, combine_provider_title_evidence, extract_year, provider_release_evidence
+from .iptv_movie_classifier import CLASSIFIER_VERSION, MAX_OLLAMA_SAMPLE_TITLES
+from .iptv_tmdb import (MATCHER_VERSION, PARSER_VERSION, combine_provider_title_evidence, extract_year,
+                        interpreted_title_evidence, parse_provider_title, proposal_candidates, provider_release_evidence)
 
 
 MOVIE_SCHEMA_VERSION = 4
@@ -212,6 +213,25 @@ class IPTVMovieStore:
                     "source_generation": None, "movie_generation": None, "matches": {}}
 
     @classmethod
+    def history_identities(cls, provider_root, provider_id, item_ids):
+        identities = {}
+        if not item_ids:
+            return identities
+        try:
+            with cls._read_catalog(provider_root, provider_id) as connection:
+                for start in range(0,len(item_ids),500):
+                    batch = item_ids[start:start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    identities.update(connection.execute(f"""
+                        SELECT s.source_id,m.tmdb_id FROM movie_sources s
+                        JOIN source_matches m USING(source_key) JOIN source_classifications sc USING(source_key)
+                        WHERE s.source_id IN ({marks}) AND {ACCEPTED_FILM_SQL}""", batch))
+        except (OSError, sqlite3.Error, RuntimeError, TypeError):
+            # Missing enrichment prevents grouping, but the raw provider item can still be replayed.
+            pass
+        return identities
+
+    @classmethod
     def lookup_sources(cls, provider_root, provider_id, tmdb_id):
         with cls._read_catalog(provider_root, provider_id) as connection:
             keys = [row[0] for row in connection.execute(f"""
@@ -223,7 +243,7 @@ class IPTVMovieStore:
             items = cls._source_rows(connection, keys) if keys else []
             return {"provider_id": provider_id, "movie_key": f"tmdb:{tmdb_id}", "items": items}
 
-    def __init__(self, provider_root, provider_id):
+    def __init__(self, provider_root, provider_id, *, read_only=False):
         self.provider_id = _text(provider_id)
         if not PROVIDER_ID_RE.fullmatch(self.provider_id):
             raise ValueError("A valid IPTV provider ID is required")
@@ -233,6 +253,9 @@ class IPTVMovieStore:
         self.database_path = (self.root / "movies.sqlite").resolve()
         if self.database_path.parent != self.root:
             raise ValueError("The IPTV movie database path escaped its provider root")
+        self._read_only = read_only
+        if read_only:
+            return
         self.root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._migration_backup = None
@@ -307,7 +330,10 @@ class IPTVMovieStore:
 
     def _connect(self, *, control=False):
         timeout_ms = CONTROL_BUSY_TIMEOUT_MS if control else 5000
-        connection = sqlite3.connect(self.database_path, timeout=timeout_ms / 1000)
+        if self._read_only:
+            connection = sqlite3.connect(self.database_path.as_uri() + '?mode=ro', uri=True, timeout=timeout_ms / 1000)
+        else:
+            connection = sqlite3.connect(self.database_path, timeout=timeout_ms / 1000)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
@@ -1631,6 +1657,11 @@ class IPTVMovieStore:
         with self._lock, self.connection(immediate=True) as connection:
             if not self._source_keys_for_movie(connection, movie_key):
                 raise KeyError("IPTV movie was not found")
+            if movie_key.startswith('source:'):
+                movie_key = self._current_movie_key(connection, movie_key.removeprefix('source:'))
+            if movie_key.startswith('tmdb:'):
+                old_keys = [f'source:{key}' for key in self._source_keys_for_movie(connection, movie_key)]
+                self._merge_memberships(connection, old_keys, movie_key)
             if included:
                 self._upsert_membership(connection, list_id, movie_key, position, time.time(), snapshot or {})
             else:
@@ -1639,6 +1670,11 @@ class IPTVMovieStore:
                     (_text(list_id), movie_key),
                 )
         return bool(included)
+
+    def membership_movie_key(self, movie_key):
+        movie_key = validate_movie_key(movie_key)
+        with self.connection() as connection:
+            return self._current_movie_key(connection, movie_key.removeprefix('source:')) if movie_key.startswith('source:') else movie_key
 
     @staticmethod
     def _source_keys_for_movie(connection, movie_key):
@@ -1880,6 +1916,8 @@ class IPTVMovieStore:
                 self._write_match_state(connection, key, state, tmdb_id=tmdb_id, method=method,
                     confidence=confidence, manual_lock=manual_lock, evidence=evidence, error_code=error_code,
                     error_message=error_message, parser_version=parser_version, matcher_version=matcher_version)
+            if claimed_at is not None and state in {'unmatched', 'ambiguous'}:
+                self._record_enrichment_members(connection, keys)
             self._apply_status_transitions(connection, status_before, keys)
 
     @staticmethod
@@ -2078,11 +2116,19 @@ class IPTVMovieStore:
                 (json.dumps(sources), operation_id)).fetchall()
             yield {row[0] for row in receipts}
 
+    def web_research_confirmed_matches(self, keys):
+        with self.connection() as connection:
+            return dict(connection.execute("""SELECT source_key,tmdb_id FROM source_matches
+                WHERE source_key IN (SELECT value FROM json_each(?))
+                AND state='matched-manual' AND manual_lock=1
+                AND json_type(evidence_json,'$.web_research')='object'""", (json.dumps(keys),)))
+
     def apply_match(self, movie_key, movie, *, manual=False, method="manual", confidence=100, evidence=None,
                     expected_category=None, preserve_match_lock=False, expected_generation=None,
                     preserve_classification_lock=False, stable_projection=False, bulk_operation_id=None,
                     stop_requested=None, expected_source_revision=None, expected_match_revision=None,
-                    bulk_automatic=False, claimed_at=None):
+                    bulk_automatic=False, claimed_at=None, review_revision=None, authorize_review=None,
+                    localization=None, enrichment_run_id=None, research_review=False):
         movie_key = validate_movie_key(movie_key)
         tmdb_id = _integer(movie.get("tmdb_id"))
         if tmdb_id <= 0:
@@ -2094,6 +2140,13 @@ class IPTVMovieStore:
                 receipt = self._bulk_match_receipt(connection, movie_key.split(':', 1)[1], bulk_operation_id)
                 if receipt:
                     return json.loads(receipt[0])['movie_key']
+            if review_revision is not None:
+                if authorize_review:
+                    authorize_review(review_revision)
+                self._guard_review_write(connection, movie_key.removeprefix('source:'), review_revision,
+                                         require_match=True, research_review=research_review)
+            if enrichment_run_id and not self._maintenance_run_authorized(connection, enrichment_run_id):
+                raise IPTVSelectionError('maintenance_run_revoked', 'Automatic Maintenance was stopped for this run.')
             if stop_requested and stop_requested():
                 raise IPTVSelectionError('bulk_apply_stopped', 'Apply stopped before the next write.')
             if stable_projection and self._bulk_generation(connection) != expected_generation:
@@ -2186,6 +2239,8 @@ class IPTVMovieStore:
                      json.dumps(evidence or {}, ensure_ascii=False), PARSER_VERSION, MATCHER_VERSION, CLASSIFIER_VERSION,
                      time.time(), time.time(), key),
                 )
+            if localization:
+                self._save_localization(connection, tmdb_id, 'ar-SA', localization)
             if new_key.startswith("tmdb:"):
                 self._merge_memberships(connection, old_keys, new_key)
             self._set_meta(connection, "movie_generation", _integer(self._meta(connection, "movie_generation", 0)) + 1)
@@ -2245,6 +2300,11 @@ class IPTVMovieStore:
         return True
 
     def save_localization(self, tmdb_id, locale, movie):
+        with self._lock, self.connection(immediate=True) as connection:
+            self._save_localization(connection, tmdb_id, locale, movie)
+        return self.localization(tmdb_id, locale)
+
+    def _save_localization(self, connection, tmdb_id, locale, movie):
         tmdb_id = _integer(tmdb_id)
         locale = _text(locale)
         if tmdb_id <= 0 or locale not in {"ar-SA", "en-US"}:
@@ -2255,31 +2315,29 @@ class IPTVMovieStore:
             "writers": movie.get("writers") or [],
             "cast": movie.get("cast") or [],
         }
-        with self._lock, self.connection(immediate=True) as connection:
-            if not connection.execute("SELECT 1 FROM tmdb_movies WHERE tmdb_id=?", (tmdb_id,)).fetchone():
-                raise KeyError("IPTV movie metadata was not found")
-            connection.execute(
-                """INSERT INTO tmdb_movie_localizations(
-                       tmdb_id,locale,title,original_title,plot,poster_url,backdrop_url,
-                       genres_json,collection_json,credits_json,raw_json,updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(tmdb_id,locale) DO UPDATE SET
-                       title=excluded.title,original_title=excluded.original_title,plot=excluded.plot,
-                       poster_url=excluded.poster_url,backdrop_url=excluded.backdrop_url,
-                       genres_json=excluded.genres_json,collection_json=excluded.collection_json,
-                       credits_json=excluded.credits_json,raw_json=excluded.raw_json,updated_at=excluded.updated_at""",
-                (
-                    tmdb_id, locale, _text(movie.get("title")), _text(movie.get("original_title")),
-                    _text(movie.get("plot")), _text(movie.get("poster_url")), _text(movie.get("backdrop_url")),
-                    json.dumps(movie.get("genres") or [], ensure_ascii=False),
-                    json.dumps(movie.get("collection") or {}, ensure_ascii=False),
-                    json.dumps(credits, ensure_ascii=False),
-                    json.dumps(movie.get("raw") or {}, ensure_ascii=False, separators=(",", ":")),
-                    time.time(),
-                ),
-            )
-            self._refresh_search_aliases(connection, source_keys=[], tmdb_ids=[tmdb_id])
-        return self.localization(tmdb_id, locale)
+        if not connection.execute("SELECT 1 FROM tmdb_movies WHERE tmdb_id=?", (tmdb_id,)).fetchone():
+            raise KeyError("IPTV movie metadata was not found")
+        connection.execute(
+            """INSERT INTO tmdb_movie_localizations(
+                   tmdb_id,locale,title,original_title,plot,poster_url,backdrop_url,
+                   genres_json,collection_json,credits_json,raw_json,updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(tmdb_id,locale) DO UPDATE SET
+                   title=excluded.title,original_title=excluded.original_title,plot=excluded.plot,
+                   poster_url=excluded.poster_url,backdrop_url=excluded.backdrop_url,
+                   genres_json=excluded.genres_json,collection_json=excluded.collection_json,
+                   credits_json=excluded.credits_json,raw_json=excluded.raw_json,updated_at=excluded.updated_at""",
+            (
+                tmdb_id, locale, _text(movie.get("title")), _text(movie.get("original_title")),
+                _text(movie.get("plot")), _text(movie.get("poster_url")), _text(movie.get("backdrop_url")),
+                json.dumps(movie.get("genres") or [], ensure_ascii=False),
+                json.dumps(movie.get("collection") or {}, ensure_ascii=False),
+                json.dumps(credits, ensure_ascii=False),
+                json.dumps(movie.get("raw") or {}, ensure_ascii=False, separators=(",", ":")),
+                time.time(),
+            ),
+        )
+        self._refresh_search_aliases(connection, source_keys=[], tmdb_ids=[tmdb_id])
 
     def localization(self, tmdb_id, locale):
         with self.connection() as connection:
@@ -2642,7 +2700,8 @@ class IPTVMovieStore:
             item = self._selected_cards(connection, view, [movie_key], favorite_list_id).get(movie_key)
             if item is None:
                 raise KeyError("IPTV movie was not found")
-            item["list_ids"] = [row[0] for row in connection.execute("SELECT list_id FROM movie_list_memberships WHERE movie_key=? ORDER BY list_id", (movie_key,))]
+            membership_key = self._current_movie_key(connection, movie_key.removeprefix('source:')) if movie_key.startswith('source:') else movie_key
+            item["list_ids"] = [row[0] for row in connection.execute("SELECT list_id FROM movie_list_memberships WHERE movie_key=? ORDER BY list_id", (membership_key,))]
             if item.get("tmdb_id"):
                 tmdb_id = int(item["tmdb_id"])
                 item["directors"] = [dict(row) for row in connection.execute("SELECT p.person_id id,p.name,p.profile_url FROM people p JOIN movie_credits c USING(person_id) WHERE c.tmdb_id=? AND c.department='director' ORDER BY c.position,p.person_id", (tmdb_id,))]
@@ -2775,6 +2834,201 @@ class IPTVMovieStore:
         ]
         return {"playlists": playlists, "categories": categories, "unclassified": category_counts.get("unclassified", 0), "genres": genres, "languages": languages, "countries": countries, "qualities": qualities}
 
+    @classmethod
+    def has_pending_maintenance(cls, provider_root, *, include_collecting=False):
+        root = Path(provider_root).resolve()
+        try:
+            with cls._read_catalog(root, root.name) as connection:
+                if cls._meta(connection, "automatic_maintenance_enabled") != "1":
+                    return False
+                states = "('collecting','pending')" if include_collecting else "('pending')"
+                return bool(connection.execute(
+                    f"SELECT 1 FROM enrichment_runs WHERE state IN {states} LIMIT 1"
+                ).fetchone())
+        except sqlite3.Error as error:
+            if (getattr(error, 'sqlite_errorcode', 0) & 255) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT):
+                raise
+            return False
+        except (FileNotFoundError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def set_automatic_maintenance(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("Choose On or Off for automatic Maintenance.")
+        with self._lock, self.connection(immediate=True) as connection:
+            previous = self._meta(connection, "automatic_maintenance_enabled")
+            # This additive schema is created only by an explicit opt-in. Ordinary
+            # catalog opens, including old v4 files, require no schema change.
+            if enabled and previous == "":
+                connection.execute("""CREATE TABLE enrichment_runs (
+                    run_id TEXT PRIMARY KEY, state TEXT NOT NULL, binding_json TEXT NOT NULL,
+                    selected_count INTEGER NOT NULL DEFAULT 0, job_id TEXT NOT NULL DEFAULT '',
+                    wait_reason TEXT NOT NULL DEFAULT '', completion_token TEXT NOT NULL DEFAULT '',
+                    revoked INTEGER NOT NULL DEFAULT 0)""")
+                connection.execute("CREATE INDEX enrichment_runs_state ON enrichment_runs(state)")
+                connection.execute("""CREATE TABLE enrichment_run_members (
+                    run_id TEXT NOT NULL REFERENCES enrichment_runs ON DELETE CASCADE, source_key TEXT NOT NULL,
+                    source_revision REAL NOT NULL, match_revision REAL NOT NULL, classification_revision REAL NOT NULL,
+                    evidence_hash BLOB NOT NULL, PRIMARY KEY(run_id,source_key)) WITHOUT ROWID""")
+            if not enabled and previous == "":
+                return False
+            self._set_meta(connection, "automatic_maintenance_enabled", int(enabled))
+            if not enabled:
+                connection.execute("""UPDATE enrichment_runs SET state='cancelled',wait_reason=''
+                    WHERE state IN ('collecting','pending')""")
+                connection.execute("UPDATE enrichment_runs SET revoked=1 WHERE state='linked' AND revoked=0")
+                connection.execute("""DELETE FROM enrichment_run_members WHERE run_id IN
+                    (SELECT run_id FROM enrichment_runs WHERE state='cancelled' OR revoked=1)""")
+        return enabled
+
+    def _begin_enrichment_run(self, connection, token, diagnostic_limit, binding):
+        previous_id = self._meta(connection, "enrichment_run_id")
+        if previous_id:
+            self._cancel_enrichment_run(connection, previous_id)
+        run_id = ""
+        if not diagnostic_limit and self._meta(connection, "automatic_maintenance_enabled") == "1":
+            run_id = token  # First lease identifies the run even when Continue rotates leases.
+            connection.execute("""INSERT INTO enrichment_runs(run_id,state,binding_json)
+                VALUES (?,'collecting',?)""", (run_id, json.dumps(binding or {})))
+        self._set_meta(connection, "enrichment_run_id", run_id)
+
+    @staticmethod
+    def _cancel_enrichment_run(connection, run_id, *, include_pending=False):
+        if not run_id:
+            return
+        states = "('collecting','pending')" if include_pending else "('collecting')"
+        cancelled = connection.execute(
+                f"UPDATE enrichment_runs SET state='cancelled',wait_reason='' WHERE run_id=? AND state IN {states}",
+                (run_id,)).rowcount
+        if include_pending:
+            cancelled += connection.execute("""UPDATE enrichment_runs SET revoked=1
+                WHERE run_id=? AND state='linked' AND revoked=0""", (run_id,)).rowcount
+        if cancelled:
+            connection.execute("DELETE FROM enrichment_run_members WHERE run_id=?", (run_id,))
+
+    # A projection updates source.updated_at even when only artwork or list order
+    # changes. Retain the fields used by first-pass and bulk identity verification.
+    @staticmethod
+    def _handoff_evidence_hash_sql(connection):
+        connection.create_function('handoff_sha256', 1, lambda text: hashlib.sha256(text.encode()).digest(),
+                                   deterministic=True)
+        return """handoff_sha256(json_array(s.provider_title,s.provider_year,s.detail_title,s.detail_year,
+            s.provider_tmdb_id,s.playlist_id,s.playlist_name,s.provider_duration,s.provider_plot,
+            s.provider_cast,s.provider_director,s.detail_json))"""
+    _HANDOFF_FILTERS = {"review_view": "unmatched", "review_scope": "leftovers"}
+
+    def _record_enrichment_members(self, connection, keys):
+        run_id = self._meta(connection, "enrichment_run_id")
+        if not keys or not run_id:
+            return
+        connection.execute(f"""INSERT OR REPLACE INTO enrichment_run_members
+            (run_id,source_key,source_revision,match_revision,classification_revision,evidence_hash)
+            SELECT ?,s.source_key,s.updated_at,m.updated_at,sc.updated_at,{self._handoff_evidence_hash_sql(connection)}
+            FROM movie_sources s JOIN source_matches m USING(source_key)
+            JOIN source_classifications sc USING(source_key)
+            WHERE s.source_key IN (SELECT value FROM json_each(?))
+              AND EXISTS(SELECT 1 FROM enrichment_runs WHERE run_id=? AND state='collecting')""",
+            (run_id, json.dumps(keys), run_id))
+
+    def _eligible_enrichment_members(self, connection, run_id, keys=None):
+        where, parameters = self._review_scope('unmatched', self._HANDOFF_FILTERS)
+        if keys is not None:
+            where = f"({where}) AND members.source_key IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(keys))
+        return [row[0] for row in connection.execute(f"""SELECT members.source_key
+            FROM enrichment_run_members members JOIN movie_sources s USING(source_key)
+            JOIN source_matches m USING(source_key) JOIN source_classifications sc USING(source_key)
+            WHERE members.run_id=? AND s.available=1 AND sc.manual_lock=0 AND ({where})
+              AND m.updated_at=members.match_revision AND sc.updated_at=members.classification_revision
+              AND (s.updated_at=members.source_revision OR {self._handoff_evidence_hash_sql(connection)}=members.evidence_hash)
+            ORDER BY members.source_key""", (run_id, *parameters))]
+
+    def _complete_enrichment_run(self, connection, run_id, token):
+        if not run_id or not connection.execute(
+                "SELECT 1 FROM enrichment_runs WHERE run_id=? AND state='collecting'", (run_id,)).fetchone():
+            return
+        keys = self._eligible_enrichment_members(connection, run_id)
+        connection.execute("""DELETE FROM enrichment_run_members WHERE run_id=?
+            AND source_key NOT IN (SELECT value FROM json_each(?))""", (run_id, json.dumps(keys)))
+        connection.execute("""UPDATE enrichment_runs SET state=?,selected_count=?,completion_token=?
+            WHERE run_id=?""", ('pending' if keys else 'empty', len(keys), token, run_id))
+
+    def _handoff_record(self, row, *, include_binding=False):
+        if not row:
+            return None
+        record = {key: row[key] for key in ('run_id', 'state', 'job_id', 'wait_reason', 'selected_count')}
+        if include_binding:
+            record.update(provider_id=self.provider_id, request_key='iptv-enrichment:' + row['run_id'],
+                          binding=json.loads(row['binding_json']))
+        return record
+
+    def pending_maintenance_handoffs(self, *, completion_token=None):
+        with self.connection() as connection:
+            connection.execute("BEGIN")
+            if self._meta(connection, "automatic_maintenance_enabled") != "1":
+                return []
+            return [self._handoff_record(row, include_binding=True) for row in connection.execute(
+                """SELECT * FROM enrichment_runs WHERE state='pending' AND (? IS NULL OR completion_token=?)
+                   ORDER BY rowid""", (completion_token, completion_token))]
+
+    def maintenance_handoff_selection(self, run_id):
+        with self.connection() as connection:
+            connection.execute("BEGIN")
+            generation = self._bulk_generation(connection)
+            if generation is None:
+                raise IPTVSelectionError('iptv_projection_in_progress', 'Finish preparing provider movies in IPTV Metadata.')
+            enabled = self._meta(connection, "automatic_maintenance_enabled") == "1"
+            pending = enabled and connection.execute(
+                "SELECT 1 FROM enrichment_runs WHERE run_id=? AND state='pending'", (run_id,)).fetchone()
+            keys = self._eligible_enrichment_members(connection, run_id) if pending else []
+            return dict(source_keys=keys, catalog_generation=generation, mode='explicit', filters=dict(self._HANDOFF_FILTERS))
+
+    def stop_maintenance_for_account(self, account_id):
+        if not account_id:
+            return
+        with self._lock, self.connection(immediate=True) as connection:
+            if self._meta(connection, "automatic_maintenance_enabled") != "1":
+                return
+            connection.execute("""UPDATE enrichment_runs SET state='cancelled',wait_reason=''
+                WHERE state IN ('collecting','pending') AND json_extract(binding_json,'$.account_id')=?""",
+                (account_id,))
+            connection.execute("""DELETE FROM enrichment_run_members WHERE run_id IN
+                (SELECT run_id FROM enrichment_runs WHERE state='cancelled')""")
+
+    def linked_maintenance_jobs(self):
+        with self.connection() as connection:
+            if not self._meta(connection, "automatic_maintenance_enabled"):
+                return []
+            return [dict(row) for row in connection.execute("""SELECT job_id,
+                json_extract(binding_json,'$.account_id') account_id FROM enrichment_runs WHERE state='linked'""")]
+
+    @classmethod
+    def _maintenance_run_authorized(cls, connection, run_id):
+        if not run_id or cls._meta(connection, "automatic_maintenance_enabled") != "1":
+            return False
+        return bool(connection.execute("""SELECT 1 FROM enrichment_runs
+            WHERE run_id=? AND state IN ('pending','linked') AND revoked=0""", (run_id,)).fetchone())
+
+    def maintenance_run_authorized(self, run_id):
+        with self.connection(control=True) as connection:
+            connection.execute("BEGIN")
+            return self._maintenance_run_authorized(connection, run_id)
+
+    def update_maintenance_handoff(self, run_id, *, job_id='', wait_reason='', state='pending'):
+        if state not in {'pending', 'cancelled', 'empty', 'linked'} or bool(job_id) != (state == 'linked'):
+            raise ValueError("Invalid automatic Maintenance handoff.")
+        with self._lock, self.connection(immediate=True) as connection:
+            if self._meta(connection, 'automatic_maintenance_enabled') != '1':
+                return False
+            changed = connection.execute("""UPDATE enrichment_runs SET state=?,job_id=?,wait_reason=?,
+                selected_count=CASE WHEN ?='empty' THEN 0 ELSE selected_count END
+                WHERE run_id=? AND (state='pending' OR (state='linked' AND ?='linked' AND job_id=? AND revoked=0))""",
+                (state, job_id, wait_reason, state, run_id, state, job_id)).rowcount
+            if changed and state in {'cancelled', 'empty'}:
+                connection.execute("DELETE FROM enrichment_run_members WHERE run_id=?", (run_id,))
+            return bool(changed)
+
     def prepare_enrichment(self, *, consent=False, diagnostic_limit=0):
         now = time.time()
         token = uuid.uuid4().hex
@@ -2784,6 +3038,7 @@ class IPTVMovieStore:
             lease = connection.execute("SELECT * FROM worker_lease WHERE lease_id=1").fetchone()
             if not bool(lease["consent"]) and not consent:
                 raise ValueError("Confirm Improve this provider's Movies before starting metadata enrichment")
+            self._begin_enrichment_run(connection, token, diagnostic_limit, None)
             connection.execute("UPDATE enrichment_queue SET status='pending',claimed_at=0,updated_at=? WHERE status='running'", (now,))
             connection.execute(
                 """INSERT INTO enrichment_queue(source_key,status,attempts,next_attempt_at,last_error,updated_at,priority,work_key,claimed_at,completed_at)
@@ -2822,7 +3077,7 @@ class IPTVMovieStore:
             self._apply_status_transitions(connection, status_before, affected_keys)
         return token
 
-    def schedule_enrichment(self, *, consent=False, diagnostic_limit=0):
+    def schedule_enrichment(self, *, consent=False, diagnostic_limit=0, handoff_binding=None):
         """Persist worker intent without classifying or populating the catalog queue."""
         now = time.time()
         token = uuid.uuid4().hex
@@ -2833,6 +3088,7 @@ class IPTVMovieStore:
             self._require_available_worker_lease(lease, now)
             if not bool(lease["consent"]) and not consent:
                 raise ValueError("Confirm Improve this provider's Movies before starting metadata enrichment")
+            self._begin_enrichment_run(connection, token, diagnostic_limit, handoff_binding)
             affected_keys = [row[0] for row in connection.execute(
                 "SELECT source_key FROM enrichment_queue WHERE status='running'"
             )]
@@ -2933,7 +3189,7 @@ class IPTVMovieStore:
             raise RuntimeError("An IPTV metadata worker already owns this provider")
         return active
 
-    def resume_worker(self, *, continue_after_restart=False):
+    def resume_worker(self, *, continue_after_restart=False, handoff_binding=None):
         token = uuid.uuid4().hex
         now = time.time()
         with self._lock, self.connection(immediate=True) as connection:
@@ -2943,6 +3199,9 @@ class IPTVMovieStore:
                 raise ValueError("Confirm Continue metadata improvement after restart")
             if not lease["consent"]:
                 raise ValueError("Confirm Improve this provider's Movies before starting metadata enrichment")
+            if lease['state'] in {'complete', 'cancelled'}:
+                self._begin_enrichment_run(connection, token, 0 if lease['state'] == 'complete' else
+                                           lease['diagnostic_limit'], handoff_binding)
             affected_keys = [row[0] for row in connection.execute(
                 "SELECT source_key FROM enrichment_queue WHERE status='running'"
             )]
@@ -2975,6 +3234,8 @@ class IPTVMovieStore:
             raise ValueError("Unsupported IPTV enrichment command")
         with self._lock, self.connection(immediate=True, control=True) as connection:
             lease = connection.execute("SELECT pid FROM worker_lease WHERE lease_id=1").fetchone()
+            if command == "cancel":
+                self._cancel_enrichment_run(connection, self._meta(connection, "enrichment_run_id"), include_pending=True)
             self._set_meta(connection, "worker_command", command)
             next_state = "pausing" if command == "pause" else "cancelling" if command == "cancel" else "starting" if command == "run" else "idle"
             if command == "pause" and (not lease or not _integer(lease["pid"])):
@@ -3044,6 +3305,11 @@ class IPTVMovieStore:
 
     def worker_finished(self, state="complete", error="", token="", *, only_active=False):
         with self._lock, self.connection(immediate=True) as connection:
+            lease = connection.execute("SELECT token,state,command FROM worker_lease WHERE lease_id=1").fetchone()
+            if state == 'complete' and lease and lease['command'] in {'pause','cancel'}:
+                state = 'paused' if lease['command'] == 'pause' else 'cancelled'
+            if state == 'complete' and lease and lease['state'] == 'cancelled':
+                return False
             clause = " AND token=?" if token else ""
             if only_active:
                 clause += " AND state IN ('starting','running','pausing','cancelling')"
@@ -3055,6 +3321,8 @@ class IPTVMovieStore:
             )
             if not cursor.rowcount:
                 return False
+            if state == 'complete' and token and lease['command'] == 'run':
+                self._complete_enrichment_run(connection, self._meta(connection, "enrichment_run_id"), token)
             self._set_meta(connection, "worker_pid", 0)
             self._set_meta(connection, "worker_state", state)
             self._set_meta(connection, "worker_command", "idle" if state != "paused" else "pause")
@@ -3062,9 +3330,13 @@ class IPTVMovieStore:
             self._set_meta(connection, "worker_finished_at", time.time())
         return True
 
-    def cancel_enrichment(self):
+    def cancel_enrichment(self, *, token=''):
         now = time.time()
         with self._lock, self.connection(immediate=True, control=True) as connection:
+            if token and not connection.execute(
+                    "SELECT 1 FROM worker_lease WHERE lease_id=1 AND token=?", (token,)).fetchone():
+                raise IPTVEnrichmentSuperseded("The IPTV metadata worker lease was lost")
+            self._cancel_enrichment_run(connection, self._meta(connection, "enrichment_run_id"), include_pending=True)
             affected_keys = [row[0] for row in connection.execute(
                 "SELECT source_key FROM enrichment_queue WHERE status='running'"
             )]
@@ -3468,7 +3740,8 @@ class IPTVMovieStore:
             meta = {row["key"]: row["value"] for row in connection.execute(
                 """SELECT key,value FROM movie_meta
                    WHERE key IN ('worker_state','worker_command','worker_error',
-                                 'movie_generation','source_catalog_generation','parser_version','matcher_version')"""
+                                 'movie_generation','source_catalog_generation','parser_version','matcher_version',
+                                 'automatic_maintenance_enabled','enrichment_run_id')"""
             )}
             lease = connection.execute("SELECT * FROM worker_lease WHERE lease_id=1").fetchone()
             summary = connection.execute(
@@ -3476,7 +3749,12 @@ class IPTVMovieStore:
             ).fetchone()
             arguments = self._status_summary_arguments(summary)
             projection = self._projection_status(connection, arguments["sources"]) if include_projection else None
+            run_id = meta.get("enrichment_run_id")
+            handoff = self._handoff_record(connection.execute(
+                "SELECT * FROM enrichment_runs WHERE run_id=?", (run_id,)).fetchone()) if run_id else None
         result = self._worker_status_payload(meta, dict(lease) if lease else {}, **arguments)
+        result.update(automatic_maintenance_enabled=meta.get('automatic_maintenance_enabled') == '1',
+                      maintenance_handoff=handoff)
         if include_projection:
             result["projection"] = projection
         return result
@@ -3535,10 +3813,42 @@ class IPTVMovieStore:
             parameters.append(playlist_id)
         return where, parameters
 
-    def _validate_leftover_selection(self, connection, keys, filters):
+    def _current_category_scope(self, connection, view, filters):
+        if view != 'unmatched' or filters.get('review_scope') != 'leftovers':
+            raise IPTVSelectionError('invalid_iptv_review_reason', 'Choose a group from the current review list.')
+        where, parameters = self._review_scope(view, {**filters, 'review_reason': ''})
+        connection.create_function("can_review_category_match", 2, self.can_match_category, deterministic=True)
+        matchable = int(filters['review_reason'] != 'choose_category')
+        return f"({where}) AND can_review_category_match(sc.status,sc.category)=?", [*parameters, matchable]
+
+    def _current_group_rows(self, connection, view, filters, generation, evidence_reader, keys=None):
+        group = filters["review_reason"]
+        where, parameters = self._current_category_scope(connection, view, filters)
+        if keys is not None:
+            where += " AND s.source_key IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(keys))
+        cursor = connection.execute(f"""SELECT {self._REVIEW_COLUMNS} {self._REVIEW_FROM}
+            WHERE s.available=1 AND ({where}) ORDER BY {self._REVIEW_ORDER}""", parameters)
+        snapshot = getattr(evidence_reader, 'snapshot', None)
+        with (snapshot() if snapshot else nullcontext(evidence_reader)) as read_evidence:
+            while batch := cursor.fetchmany(100):
+                rows = [self._review_item(row, generation) for row in batch]
+                self.populate_review_actions(rows, read_evidence)
+                yield from (row for row in rows if row['review_group'] == group)
+
+    def _selection_review_scope(self, connection, view, filters, evidence_reader, keys=None):
+        if filters.get('review_reason') == 'choose_category':
+            return self._current_category_scope(connection, view, filters)
+        if filters.get('review_reason') not in self.REVIEW_ACTION_GROUPS.values():
+            return self._review_scope(view, filters)
+        generation = self._bulk_generation(connection)
+        rows = self._current_group_rows(connection, view, filters, generation, evidence_reader, keys)
+        return "s.source_key IN (SELECT value FROM json_each(?))", [json.dumps([r['source_key'] for r in rows])]
+
+    def _validate_leftover_selection(self, connection, keys, filters, evidence_reader=None):
         if not keys or filters.get("review_scope") != "leftovers":
             return
-        where, parameters = self._review_scope(filters.get("review_view"), filters)
+        where, parameters = self._selection_review_scope(connection, filters.get("review_view"), filters, evidence_reader, keys)
         count = connection.execute(
             f"""SELECT COUNT(*) FROM source_matches m JOIN movie_sources s USING(source_key)
                 LEFT JOIN source_classifications sc USING(source_key)
@@ -3549,41 +3859,209 @@ class IPTVMovieStore:
         if count != len(keys):
             raise IPTVSelectionError("bulk_selection_count_changed", "Some selected sources are no longer in the review queue. Refresh the selection.")
 
-    def review_queue(self, view="needs-review", *, page=1, page_size=50, filters=None):
+    # Start the review query with the indexed match states, before joining provider metadata.
+    _REVIEW_FROM = """FROM source_matches m CROSS JOIN movie_sources s USING(source_key)
+                      LEFT JOIN source_classifications sc USING(source_key)"""
+    _REVIEW_ORDER = 'm.stale DESC,m.updated_at DESC,s.position,s.source_key'
+    _REVIEW_COLUMNS = """s.source_key,s.source_id,s.provider_title,s.provider_year,s.detail_title,s.detail_year,
+        s.provider_tmdb_id,s.playlist_name,m.state,m.tmdb_id,m.method,m.confidence,m.manual_lock,
+        m.evidence_json,m.error_code,m.error_message,m.parser_version,m.matcher_version,m.stale,
+        s.updated_at source_revision,m.updated_at match_revision,sc.updated_at classification_revision,
+        COALESCE(sc.category,'unclassified') category,COALESCE(sc.status,'pending') classification_status,
+        COALESCE(sc.confidence,0) classification_confidence,COALESCE(sc.method,'') classification_method,
+        COALESCE(sc.review_reason,'') classification_review_reason,COALESCE(sc.manual_lock,0) classification_manual_lock"""
+
+    def _review_item(self, row, generation):
+        item = dict(row)
+        try:
+            item["evidence"] = json.loads(item.pop("evidence_json") or "{}")
+        except ValueError:
+            item["evidence"] = {}
+        item['review_revision'] = {key: item[key] for key in
+            ('source_key', 'source_revision', 'classification_revision', 'match_revision')}
+        item['review_revision'].update(provider_id=self.provider_id, catalog_generation=generation)
+        return item
+
+    def review_source(self, key):
+        with self.connection() as connection:
+            connection.execute('BEGIN')
+            generation = self._bulk_generation(connection)
+            if generation is None:
+                raise ValueError('Provider movies are being prepared. Refresh the review list.')
+            row = connection.execute(f"""SELECT {self._REVIEW_COLUMNS},q.status queue_status
+                {self._REVIEW_FROM} LEFT JOIN enrichment_queue q USING(source_key)
+                WHERE s.available=1 AND s.source_key=?""", (key,)).fetchone()
+            if not row:
+                raise ValueError('This listing is no longer available. Refresh the review list.')
+            return self._review_item(row, generation)
+
+    REVIEW_ACTION_GROUPS = {'category': 'choose_category', 'compare': 'possible_match', 'search': 'no_candidate'}
+
+    @staticmethod
+    def source_title_evidence(source, *, preserve_numbered_brackets=False):
+        return combine_provider_title_evidence(
+            source.get("provider_title"), source.get("provider_year"),
+            source.get("detail_title"), source.get("detail_year"),
+            playlist_name=source.get("playlist_name"), preserve_numbered_brackets=preserve_numbered_brackets,
+        )
+
+    @staticmethod
+    def _saved_review_matches_source(saved, row, parsed):
+        if not saved or saved.get('source_key') != row['source_key'] or 'provider_year' not in saved:
+            return False
+        if (parse_provider_title(saved.get('provider_title'))['raw_title'] != parsed['raw_title']
+                or extract_year(saved['provider_year']) != extract_year(row['provider_year'])):
+            return False
+        evidence = saved.get('evidence')
+        if isinstance(evidence, dict) and evidence.get('interpretation_group') and not parsed.get('preserve_numbered_brackets'):
+            parsed = IPTVMovieStore.source_title_evidence(row, preserve_numbered_brackets=True)
+        identity = evidence.get('identity') if isinstance(evidence, dict) else None
+        if isinstance(identity, dict):
+            current = interpreted_title_evidence(parsed, {})['bulk_identity']
+            if any(identity[key] != current[key] for key in ('provider_aliases','provider_year','provider_titles') if key in identity):
+                return False
+        recovery = evidence.get('recovery') if isinstance(evidence, dict) else None
+        recovery_input = recovery.get('input', recovery) if isinstance(recovery, dict) else {}
+        prior = recovery_input.get('provider') if isinstance(recovery_input, dict) else None
+        if isinstance(prior, dict):
+            return (('detail_title' not in prior or parse_provider_title(prior['detail_title'])['raw_title'] == parsed['detail_title'])
+                    and ('detail_year' not in prior or extract_year(prior['detail_year']) == extract_year(row['detail_year'])))
+        return True
+
+    @staticmethod
+    def review_conflict(source_year, candidate):
+        year = candidate['year']
+        if source_year and year and source_year != year:
+            return f'The provider lists {source_year}. The TMDB candidate lists {year}.'
+        return candidate['reason'] or 'Compare the candidate with the provider listing.'
+
+    @classmethod
+    def populate_review_actions(cls, rows, evidence_reader):
+        evidence = evidence_reader([row['source_key'] for row in rows]) if rows and evidence_reader else {}
+        for row in rows:
+            saved = evidence.get(row['source_key']) or {}
+            parsed = cls.source_title_evidence(row)
+            if not cls._saved_review_matches_source(saved, row, parsed):
+                saved = {}
+            candidates = proposal_candidates(row) if not row['stale'] else []
+            provenance = 'catalog'
+            if not candidates:
+                candidates = proposal_candidates(saved) if saved.get('outcome') not in ('failed', 'unmatched', 'categorized') else []
+                provenance = 'scan' if all(saved.get(field) == row[field] for field in
+                    ('source_revision', 'match_revision', 'classification_revision')) else 'earlier-scan'
+            source_year = parsed['year']
+            for candidate in candidates:
+                candidate.update(provenance=provenance, reason=cls.review_conflict(source_year, candidate))
+            suggested = saved.get('category')
+            suggested = suggested if suggested in ('film', 'plays', 'sports', 'music', 'misc') else None
+            category = row['category']
+            if category == 'unclassified' or row['classification_status'] != 'classified':
+                action = 'category'
+                reason = {
+                    'missing-title': 'The listing has no title to help identify its category.',
+                    'mixed-or-unclear-playlist': 'The playlist contains different kinds of programs.',
+                    'no-high-confidence-playlist-default': 'The playlist does not identify a clear category.',
+                }.get(row['classification_review_reason'], 'The provider listing has no confirmed category.')
+            elif not cls.can_review_match(row):
+                action = 'category'
+                reason = f'This listing is classified as {category.title()}. Confirm or correct its category.'
+            elif candidates:
+                action, reason = 'compare', candidates[0]['reason']
+            else:
+                action = 'search'
+                reason = saved.get('review_reason') or 'No usable TMDB candidate is saved for this listing.'
+            row.update(review_group=cls.REVIEW_ACTION_GROUPS[action], review_action=action, review_reason_text=reason, review_candidates=candidates,
+                       suggested_category=suggested if action == 'category' else None)
+            if saved.get('_review_account') and (provenance != 'catalog' or row['suggested_category']):
+                row['review_revision']['account_id'] = saved['_review_account']
+
+    @staticmethod
+    def can_match_category(status, category):
+        return status == 'classified' and category in ('film', 'plays')
+
+    @classmethod
+    def can_review_match(cls, row):
+        return cls.can_match_category(row['classification_status'], row['category'])
+
+    def _guard_review_write(self, connection, key, revision, *, require_match=False, research_review=False):
+        if not isinstance(revision, dict) or revision.get('provider_id') != self.provider_id or revision.get('source_key') != key:
+            raise ValueError('This review belongs to a different listing. Refresh the review list.')
+        if not all(type(revision.get(field)) in (int, float) for field in
+                   ('source_revision', 'classification_revision', 'match_revision', 'catalog_generation')):
+            raise ValueError('Refresh the listing to get its current review details.')
+        generation = self._bulk_generation(connection)
+        row = connection.execute(f"""SELECT sc.category,sc.status classification_status,sc.manual_lock {self._REVIEW_FROM} WHERE s.source_key=?
+            AND s.available=1 AND m.manual_lock=0 AND s.updated_at=? AND sc.updated_at=? AND m.updated_at=?
+            AND m.state IN ('unprocessed','ambiguous','unmatched')
+            AND NOT EXISTS (SELECT 1 FROM enrichment_queue q WHERE q.source_key=s.source_key AND q.status='running')""",
+            (key, revision.get('source_revision'), revision.get('classification_revision'),
+             revision.get('match_revision'))).fetchone()
+        if not row or generation is None or generation != revision.get('catalog_generation'):
+            raise IPTVSelectionError('iptv_review_changed', 'This listing changed. Refresh the review list before saving.')
+        if research_review:
+            if row['category'] not in ('film', 'unclassified') or row['manual_lock']:
+                raise IPTVSelectionError('iptv_review_changed', 'The listing is no longer eligible for research matching.')
+        elif require_match and not self.can_review_match(row):
+            raise IPTVSelectionError('iptv_review_changed', 'Confirm the listing category before matching a movie.')
+
+    def review_queue(self, view="needs-review", *, page=1, page_size=50, filters=None, evidence_reader=None):
         page = max(1, _integer(page) or 1)
         page_size = min(100, max(1, _integer(page_size) or 50))
-        where, parameters = self._review_scope(view, filters)
+        filters = filters or {}
+        current_group = filters.get('review_reason') in self.REVIEW_ACTION_GROUPS.values()
+        where, parameters = self._review_scope(view, {**filters, 'review_reason': ''} if current_group else filters)
+        combined = view == 'unmatched' and filters.get('review_scope') == 'leftovers'
         with self.connection() as connection:
+            connection.execute('BEGIN')
+            generation = self._bulk_generation(connection)
+            extra = {}
+            if combined:
+                summary = connection.execute('SELECT available_sources FROM movie_status_summary WHERE summary_id=1').fetchone()
+                projection = self._projection_status(connection, summary[0] if summary else 0)
+                extra = {'ready': generation is not None and projection['state'] == 'complete', 'projection': projection}
+                if not extra['ready']:
+                    return {**extra, 'queue_total': None, 'total': None, 'items': [], 'page': 1,
+                            'view': view, 'page_size': page_size, 'selection_limit': IPTV_SELECTION_LIMIT}
+            if filters.get('review_reason') == 'choose_category':
+                where, parameters = self._current_category_scope(connection, view, filters)
+            elif current_group:
+                base, _ = self._review_scope(view, {'review_scope': 'leftovers'})
+                extra['queue_total'] = connection.execute(
+                    f"SELECT COUNT(*) {self._REVIEW_FROM} WHERE s.available=1 AND ({base})").fetchone()[0]
+                items, total, visible_page = [], 0, 1
+                for item in self._current_group_rows(connection, view, filters, generation, evidence_reader):
+                    item_page = total // page_size + 1
+                    total += 1
+                    if item_page <= page:
+                        if visible_page != item_page:
+                            visible_page, items = item_page, []
+                        items.append(item)
+                return {**extra, 'view': view, 'items': items, 'page': visible_page, 'page_size': page_size,
+                        'total': total, 'selection_limit': IPTV_SELECTION_LIMIT}
             total = connection.execute(
-                f"""SELECT COUNT(*) FROM source_matches m JOIN movie_sources s USING(source_key)
-                    LEFT JOIN source_classifications sc USING(source_key)
-                    WHERE s.available=1 AND ({where})""",
+                f"SELECT COUNT(*) {self._REVIEW_FROM} WHERE s.available=1 AND ({where})",
                 parameters,
             ).fetchone()[0]
+            if combined:
+                base, _ = self._review_scope(view, {'review_scope': 'leftovers'})
+                extra['queue_total'] = total if base == where else connection.execute(
+                    f"SELECT COUNT(*) {self._REVIEW_FROM} WHERE s.available=1 AND ({base})").fetchone()[0]
+                page = min(page, max(1, (total + page_size - 1) // page_size))
             rows = connection.execute(
-                f"""SELECT s.source_key,s.source_id,s.provider_title,s.provider_year,s.detail_title,s.detail_year,s.provider_tmdb_id,
-                            s.playlist_name,m.state,m.tmdb_id,m.method,m.confidence,m.manual_lock,
-                            m.evidence_json,m.error_code,m.error_message,m.parser_version,m.matcher_version,m.stale,
-                            COALESCE(sc.category,'unclassified') category,COALESCE(sc.status,'pending') classification_status,
-                            COALESCE(sc.confidence,0) classification_confidence,
-                            COALESCE(sc.method,'') classification_method,COALESCE(sc.review_reason,'') classification_review_reason,
-                            COALESCE(sc.manual_lock,0) classification_manual_lock
-                     FROM source_matches m JOIN movie_sources s USING(source_key)
-                     LEFT JOIN source_classifications sc USING(source_key)
+                f"""WITH visible AS MATERIALIZED (
+                     SELECT s.source_key {self._REVIEW_FROM}
                      WHERE s.available=1 AND ({where})
-                     ORDER BY m.stale DESC,m.updated_at DESC,s.position,s.source_key LIMIT ? OFFSET ?""",
+                     ORDER BY {self._REVIEW_ORDER} LIMIT ? OFFSET ?)
+                     SELECT {self._REVIEW_COLUMNS} {self._REVIEW_FROM}
+                     WHERE m.source_key IN (SELECT source_key FROM visible)
+                     ORDER BY {self._REVIEW_ORDER}""",
                 [*parameters, page_size, (page - 1) * page_size],
             ).fetchall()
-        items = []
-        for row in rows:
-            item = dict(row)
-            try:
-                item["evidence"] = json.loads(item.pop("evidence_json") or "{}")
-            except json.JSONDecodeError:
-                item["evidence"] = {}
-            items.append(item)
+        items = [self._review_item(row, generation) for row in rows]
+        if combined:
+            self.populate_review_actions(items, evidence_reader)
         return {"view": _text(view), "items": items, "page": page, "page_size": page_size,
-                "total": int(total), "selection_limit": IPTV_SELECTION_LIMIT}
+                "total": int(total), "selection_limit": IPTV_SELECTION_LIMIT, **extra}
 
     def classification_rows(self, *, only_pending=False, limit=1000, offset=0):
         clause = "AND sc.manual_lock=0 AND (sc.status='pending' OR sc.classifier_version<>?)" if only_pending else ""
@@ -3601,12 +4079,20 @@ class IPTVMovieStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def save_playlist_classification(self, playlist_id, playlist_name, decision):
+    def playlist_sample_titles(self, playlist_id):
+        with self.connection() as connection:
+            return [row[0] for row in connection.execute(
+                """SELECT provider_title FROM movie_sources WHERE available=1 AND playlist_id=?
+                   ORDER BY position,source_key LIMIT ?""", (playlist_id, MAX_OLLAMA_SAMPLE_TITLES))]
+
+    def save_playlist_classification(self, playlist_id, playlist_name, decision, *, expected_generation=None):
         decision = decision if isinstance(decision, dict) else {}
         category = _text(decision.get("category")).casefold()
         if category not in CATEGORIES:
             category = "unclassified"
         with self._lock, self.connection(immediate=True) as connection:
+            if expected_generation is not None and self._bulk_generation(connection) != expected_generation:
+                raise IPTVSelectionError('iptv_selection_changed', 'Provider movies changed during classification.')
             connection.execute(
                 """INSERT INTO playlist_classifications(playlist_id,playlist_name,category,status,
                        confidence,method,evidence_json,classifier_version,mixed,manual_lock,updated_at)
@@ -3697,7 +4183,8 @@ class IPTVMovieStore:
 
     def apply_classification_decisions(self, decisions, *, manual=False, preserve_manual_locks=False,
                                        expected_generation=None, preserve_match_locks=False, stable_projection=False,
-                                       bulk_operation_id=None, stop_requested=None):
+                                       bulk_operation_id=None, stop_requested=None, review_revision=None, authorize_review=None,
+                                       enrichment_token='', enrichment_run_id=None):
         rows = [row for row in list(decisions or []) if isinstance(row, dict) and _text(row.get("source_key"))]
         if len(rows) > 5000:
             raise ValueError('The classification selection exceeds the safe limit')
@@ -3707,6 +4194,15 @@ class IPTVMovieStore:
         now = time.time()
         decision_keys = [_text(row.get("source_key")) for row in rows]
         with self._lock, self.connection(immediate=True) as connection:
+            if enrichment_token and not connection.execute(
+                    "SELECT 1 FROM worker_lease WHERE token=? AND command='run'", (enrichment_token,)).fetchone():
+                return result
+            if review_revision is not None:
+                if len(decision_keys) != 1:
+                    raise ValueError('Choose a category for one listing.')
+                if authorize_review:
+                    authorize_review(review_revision)
+                self._guard_review_write(connection, decision_keys[0], review_revision)
             if stop_requested and stop_requested():
                 raise IPTVSelectionError('bulk_apply_stopped', 'Apply stopped before the next write.')
             if stable_projection and self._bulk_generation(connection) != expected_generation:
@@ -3722,6 +4218,8 @@ class IPTVMovieStore:
                 ).fetchone():
                     result["applied"].append(key)
                     continue
+                if enrichment_run_id and not self._maintenance_run_authorized(connection, enrichment_run_id):
+                    raise IPTVSelectionError('maintenance_run_revoked', 'Automatic Maintenance was stopped for this run.')
                 current_row = connection.execute(
                     "SELECT * FROM source_classifications WHERE source_key=?", (key,)
                 ).fetchone()
@@ -3798,14 +4296,23 @@ class IPTVMovieStore:
                     if next_state != 'unprocessed' or match["state"] in {'ambiguous', 'unmatched'}:
                         self._write_match_state(connection, key, next_state, method=current["method"],
                                                 evidence=decision["evidence"])
+                elif review_revision is not None:
+                    if category != 'film':
+                        self._write_match_state(connection, key, 'unprocessed', method='classified-non-film')
+                    elif connection.execute("""SELECT 1 FROM source_matches m JOIN enrichment_queue q USING(source_key)
+                            WHERE m.source_key=? AND m.state='unprocessed' AND q.status='done'""", (key,)).fetchone():
+                        # The worker already finished this source and cannot stage it again.
+                        self._write_match_state(connection, key, 'unmatched', method='manual-classification')
                 result["applied"].append(key)
             if result["applied"]:
+                if enrichment_token:
+                    self._record_enrichment_members(connection, result["applied"])
                 self._set_meta(connection, "movie_generation", _integer(self._meta(connection, "movie_generation", 0)) + 1)
             self._apply_status_transitions(connection, status_before, decision_keys)
         return result
 
     def resolve_selection(self, *, mode="explicit", selected_keys=None, filters=None, page=1, page_size=50,
-                          max_selection=IPTV_SELECTION_LIMIT, bulk=False):
+                          max_selection=IPTV_SELECTION_LIMIT, bulk=False, evidence_reader=None):
         mode = _text(mode) or "explicit"
         if mode == "all_filtered":
             mode = "all-filtered"
@@ -3815,8 +4322,9 @@ class IPTVMovieStore:
         if filters.get("review_reason") and (filters.get("review_scope") != "leftovers" or
                                              filters.get("review_view") != "unmatched"):
             raise IPTVSelectionError('invalid_iptv_review_reason', 'Review reasons require the combined Unmatched queue.')
-        if bulk:
-            return self._resolve_bulk_selection(mode, selected_keys, filters, page, page_size)
+        if bulk or filters.get('review_reason') in self.REVIEW_ACTION_GROUPS.values():
+            limit = IPTV_BULK_SELECTION_LIMIT if bulk else min(IPTV_SELECTION_LIMIT, max(1, _integer(max_selection) or IPTV_SELECTION_LIMIT))
+            return self._resolve_bulk_selection(mode, selected_keys, filters, page, page_size, limit, evidence_reader)
         generation = self.source_generation()
         max_selection = min(IPTV_SELECTION_LIMIT, max(1, _integer(max_selection) or IPTV_SELECTION_LIMIT))
         limit_message = f"Choose up to {max_selection:,} IPTV sources per job. Add the current page or narrow the filters."
@@ -3851,6 +4359,8 @@ class IPTVMovieStore:
                         filters.get("review_view"), page=query_page, page_size=bounded_page_size,
                         filters=filters,
                     )
+                    if result.get('ready') is False:
+                        raise IPTVSelectionError('iptv_projection_in_progress', 'Wait until provider movies finish preparing.')
                     if mode == "all-filtered" and result["total"] > max_selection:
                         raise IPTVSelectionError("iptv_selection_too_large", limit_message)
                     keys.extend(item["source_key"] for item in result["items"])
@@ -3872,8 +4382,7 @@ class IPTVMovieStore:
             raise IPTVSelectionError('iptv_selection_changed', 'The provider catalog changed. Select the sources again.')
         return {"source_keys": keys, "catalog_generation": generation, "mode": mode, "filters": filters}
 
-    def _resolve_bulk_selection(self, mode, selected_keys, filters, page, page_size):
-        limit = IPTV_BULK_SELECTION_LIMIT
+    def _resolve_bulk_selection(self, mode, selected_keys, filters, page, page_size, limit, evidence_reader):
         with self.connection() as connection:
             connection.execute("BEGIN")
             generation = self._bulk_generation(connection)
@@ -3882,7 +4391,7 @@ class IPTVMovieStore:
             if mode == 'explicit':
                 keys = list(dict.fromkeys(_text(key).removeprefix('source:') for key in (selected_keys or [])))
                 if len(keys) <= limit and filters.get('review_scope') == 'leftovers':
-                    self._validate_leftover_selection(connection, keys, filters)
+                    self._validate_leftover_selection(connection, keys, filters, evidence_reader)
                 elif len(keys) <= limit and any(not connection.execute(
                     "SELECT 1 FROM movie_sources WHERE source_key=? AND available=1", (key,)
                 ).fetchone() for key in keys):
@@ -3891,20 +4400,23 @@ class IPTVMovieStore:
                 view = filters.get('review_view')
                 if view not in {'classification-review', 'needs-review', 'unmatched', 'failed', 'manual'}:
                     raise IPTVSelectionError('invalid_selection_mode', 'Choose an IPTV Metadata review queue.')
-                where, parameters = self._review_scope(view, filters)
+                where, parameters = self._selection_review_scope(connection, view, filters, evidence_reader)
                 size = min(100, max(1, _integer(page_size) or 50)) if mode == 'page' else limit + 1
                 offset = (max(1, _integer(page) or 1) - 1) * size if mode == 'page' else 0
+                if offset and view == 'unmatched' and filters.get('review_scope') == 'leftovers':
+                    total = connection.execute(
+                        f"SELECT COUNT(*) {self._REVIEW_FROM} WHERE s.available=1 AND ({where})", parameters).fetchone()[0]
+                    offset = min(offset, max(0, total - 1) // size * size)
                 keys = [row[0] for row in connection.execute(
-                    f"""SELECT s.source_key FROM source_matches m JOIN movie_sources s USING(source_key)
-                         LEFT JOIN source_classifications sc USING(source_key)
+                    f"""SELECT s.source_key {self._REVIEW_FROM}
                          WHERE s.available=1 AND ({where})
-                         ORDER BY m.stale DESC,m.updated_at DESC,s.position,s.source_key LIMIT ? OFFSET ?""",
+                         ORDER BY {self._REVIEW_ORDER} LIMIT ? OFFSET ?""",
                     [*parameters, size, offset])]
         if len(keys) > limit:
             raise IPTVSelectionError('iptv_selection_too_large', f'Choose up to {limit:,} sources for one bulk job.')
         return {'source_keys': keys, 'catalog_generation': generation, 'mode': mode, 'filters': filters}
 
-    def bulk_sources(self, keys, generation):
+    def bulk_sources(self, keys, generation, *, enrichment_run_id=None):
         with self.connection() as connection:
             connection.execute("BEGIN")
             if self._bulk_generation(connection) != generation:
@@ -3914,20 +4426,34 @@ class IPTVMovieStore:
                     s.updated_at AS source_revision,s.playlist_name,s.provider_tmdb_id,sc.category,
                      sc.confidence AS classification_confidence, sc.updated_at AS classification_revision,
                     sc.manual_lock AS classification_manual_lock, COALESCE(m.manual_lock,0) AS match_manual_lock,
-                    m.state AS match_state,m.stale AS match_stale,m.updated_at AS match_revision
+                    m.state AS match_state,m.stale AS match_stale,m.updated_at AS match_revision,
+                    m.evidence_json AS match_evidence_json,q.status AS queue_status
                 FROM movie_sources s JOIN source_classifications sc USING(source_key)
                 LEFT JOIN source_matches m USING(source_key)
+                LEFT JOIN enrichment_queue q USING(source_key)
                 WHERE s.available=1 AND s.source_key IN ({','.join('?' for _ in keys)})""", keys).fetchall()
-        return {row['source_key']: dict(row) for row in rows}
+            sources = {row['source_key']: dict(row) for row in rows}
+            for source in sources.values():
+                source['catalog_generation'] = generation
+            if enrichment_run_id:
+                current = set(self._eligible_enrichment_members(connection, enrichment_run_id, keys))
+                for key, source in sources.items():
+                    source['handoff_evidence_current'] = key in current
+            return sources
 
-    def bulk_catalog_continuation(self, keys, filters, raw_generation):
+    def bulk_catalog_continuation(self, keys, filters, raw_generation, *, evidence_reader=None, enrichment_run_id=None):
         with self.connection() as connection:
             connection.execute('BEGIN')
             generation = self._bulk_generation(connection)
             projection = connection.execute('SELECT state FROM projection_jobs WHERE job_id=1').fetchone()
             if generation is None or generation != raw_generation or not projection or projection[0] != 'complete':
                 raise IPTVSelectionError('iptv_projection_in_progress', 'Finish preparing provider movies in IPTV Metadata before resuming.')
-            where, parameters = self._review_scope(filters['review_view'], filters) if filters.get('review_view') else ('1', [])
+            if enrichment_run_id:
+                if not self._maintenance_run_authorized(connection, enrichment_run_id):
+                    return generation, set()
+                return generation, set(self._eligible_enrichment_members(connection, enrichment_run_id, keys))
+            where, parameters = (self._selection_review_scope(connection, filters['review_view'], filters, evidence_reader, keys)
+                                 if filters.get('review_view') else ('1', []))
             eligible = {row[0] for row in connection.execute(f"""SELECT s.source_key FROM movie_sources s
                 LEFT JOIN source_matches m USING(source_key) LEFT JOIN source_classifications sc USING(source_key)
                 WHERE s.available=1 AND coalesce(m.manual_lock,0)=0

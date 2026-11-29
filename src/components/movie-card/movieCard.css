@@ -335,6 +335,7 @@
 }
 
 .continue-movie-card > h3 {
+  grid-row: 3;
   overflow: hidden;
   margin: 10px 0 0;
   color: var(--text-strong);
@@ -345,6 +346,8 @@
 }
 
 .continue-movie-card > p {
+  grid-row: 4;
+  overflow-wrap: anywhere;
   margin: 4px 0 0;
   color: var(--text-muted);
   font-size: 0.76rem;
@@ -451,32 +454,6 @@
 
 .upcoming-movie-copy svg {
   flex: 0 0 auto;
-}
-
-.continue-movie-menu button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-soft);
-  padding: 10px 12px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 0.8rem;
-  text-align: left;
-}
-
-.continue-movie-menu button:last-child {
-  border-bottom: 0;
-}
-
-.continue-movie-menu button:hover,
-.continue-movie-menu button:focus-visible {
-  background: #d4af3712;
-  color: var(--projector-gold);
-  outline: none;
 }
 
 .unified-expand-affordance {

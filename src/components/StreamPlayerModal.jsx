@@ -1,8 +1,9 @@
 import Button, { ActionLink } from './ui/Button.jsx';
 import DialogShell, { DialogHeader } from './ui/DialogShell.jsx';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Loader2, Play, X } from 'lucide-react';
+import { AlertTriangle, Loader2, X } from 'lucide-react';
 import { fetchJson } from '../api/client.js';
+import { recordWebLaunch, webMovieTarget } from '../api/webHistory.js';
 import { buildStreamTemplateUrl, canResolveMovieStreamTemplate, streamTemplateTokens } from '../utils/appUtils.js';
 import usePlayerDialog from '../hooks/usePlayerDialog.js';
 import useIPTVMovieAvailability from '../hooks/useIPTVMovieAvailability.js';
@@ -11,6 +12,8 @@ import useIPTVPlaybackSession from '../features/iptv/useIPTVPlaybackSession.js';
 import IPTVPlayer from '../features/iptv/IPTVPlayer.jsx';
 import IPTVSourceList from '../features/iptv/IPTVSourceList.jsx';
 import YouTubeMovieSource from './YouTubeMovieSource.jsx';
+import MovieWebSearchSource, { ResultPlayer, useMovieWebSearch } from './MovieWebSearchSource.jsx';
+import StreamSourceList from './StreamSourceList.jsx';
 import './streamPlayer.css';
 
 export function WebStreamPlayer({ embedUrl, title, sandboxed = false }) {
@@ -54,8 +57,10 @@ export function StreamPlayerDialog({ title, label = 'Stream', kicker = 'Streamin
 
 export default function StreamPlayerModal({ state, config = {}, onClose }) {
   const title = [state.title, state.year].filter(Boolean).join(' ');
-  const [web, setWeb] = useState(state.embedUrl ? { url: state.embedUrl, sandboxed: state.sandboxed } : null);
-  const [youtube, setYoutube] = useState(false);
+  const [web, setWeb] = useState(state.embedUrl ? { url: state.embedUrl, sandboxed: state.sandboxed,
+    mode: state.mode, onOpen: state.onExternalOpen } : null);
+  const [discovery, setDiscovery] = useState('');
+  const research = useMovieWebSearch(state.movie, config.enabled);
   const [versions, setVersions] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -94,7 +99,10 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
       const url = buildStreamTemplateUrl(source.url_template, ids);
       if (!controller.signal.aborted) {
         setVersions(null);
-        setWeb({ url, mode: source.mode, sandboxed: source.sandboxed });
+        const remember = () => recordWebLaunch({ ...webMovieTarget(state.movie), ...ids },
+          { kind: 'template', provider_id: source.id, template: source.url_template, mode: source.mode || 'embed' });
+        if (source.mode !== 'browser') remember();
+        setWeb({ url, mode: source.mode, sandboxed: source.sandboxed, onOpen: remember });
       }
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message);
@@ -143,7 +151,8 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
   async function changeSource() {
     request.current?.abort();
     setWeb(null);
-    setYoutube(false);
+    if (discovery === 'research') research.newSession();
+    setDiscovery('');
     setVersions(null);
     setBusy(false);
     setError('');
@@ -156,22 +165,44 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
   }
 
   function providerRow(provider, available) {
-    return <button type="button" key={provider.provider_id} disabled={busy || !available}
-      className={provider.provider_id === state.highlightedProviderId ? 'stream-source-highlighted' : ''}
-      onClick={() => chooseProvider(provider)}>
-      <span><strong dir="auto">{provider.name}</strong><small>{available ? 'In catalog'
+    return { id: 'iptv-' + provider.provider_id, disabled: !available, hideUnavailable: true,
+      highlighted: provider.provider_id === state.highlightedProviderId,
+      value: () => chooseProvider(provider), title: provider.name, detail: available ? 'In catalog'
         : provider.state === 'checking' ? 'Checking saved catalog'
-          : provider.state === 'unknown' ? 'Catalog unavailable' : 'Not in saved catalog'}</small></span>
-      {available && <Play size={18} />}
-    </button>;
+          : provider.state === 'unknown' ? 'Catalog unavailable' : 'Not in saved catalog' };
   }
 
-  const canChangeSource = state.movie && (web || session.playback || versions || youtube);
+  async function chooseDiscovery(source) {
+    const controller = beginRequest();
+    try {
+      await session.stopActive();
+      if (controller.signal.aborted) return;
+      setDiscovery(source);
+      if (source === 'research') research.start();
+    } catch (failure) { if (!controller.signal.aborted) setError(failure.message); }
+    finally { if (!controller.signal.aborted) setBusy(false); }
+  }
+  const choices = [
+    ...matched.map(provider => providerRow(provider, true)),
+    ...webSources.map(source => ({ id: 'web-' + source.id, value: () => chooseWeb(source), title: source.label,
+      disabled: !selectableWebSources.includes(source), hideUnavailable: true,
+      detail: selectableWebSources.includes(source) ? 'Availability unknown' : 'Movie identity unavailable' })),
+    ...(config.enabled ? [{ id: 'youtube', title: 'YouTube', detail: 'Find full movies · runtime ±5%',
+      disabled: !state.movie?.tmdb_id, hideUnavailable: true, value: () => chooseDiscovery('youtube') }] : []),
+    ...(state.movie ? [{ id: 'research', title: 'Just find it AI', disabled: !config.enabled, hideUnavailable: true,
+      detail: research.setup || 'Search public websites for the full film', value: () => chooseDiscovery('research') }] : []),
+    ...other.map(provider => providerRow(provider, false)),
+  ];
+  const canChangeSource = state.movie && (web || session.playback || versions || discovery);
   return <StreamPlayerDialog title={title} onClose={onClose}
     headerActions={canChangeSource && <Button type="button" onClick={changeSource}>Change source</Button>}>
-      {youtube ? <YouTubeMovieSource movie={state.movie} Player={WebStreamPlayer} />
+      {state.directItem ? <ResultPlayer item={state.directItem} Player={WebStreamPlayer}
+        initialPosition={state.initialPosition} originalDuration={state.originalDuration}
+        playOnReady onPlayingSource={() => state.savedSource} onUnavailable={state.onSourceUnavailable} />
+        : discovery === 'research' ? <MovieWebSearchSource movie={state.movie} search={research} Player={WebStreamPlayer} />
+        : discovery === 'youtube' ? <YouTubeMovieSource movie={state.movie} Player={WebStreamPlayer} />
         : web?.mode === 'browser' ? <div className="stream-source-stage">
-          <ActionLink href={web.url} target="_blank" rel="noopener noreferrer">Open in browser</ActionLink>
+          <ActionLink href={web.url} target="_blank" rel="noopener noreferrer" onClick={web.onOpen}>Open in browser</ActionLink>
         </div>
         : web ? <WebStreamPlayer embedUrl={web.url} title={title} sandboxed={web.sandboxed} />
         : session.playback ? <IPTVPlayer playback={session.playback} />
@@ -182,21 +213,7 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
             </div>}
             {versions ? <IPTVSourceList sources={versions.sources} disabled={busy}
               onChoose={source => playVersion(versions.provider, source)} />
-              : <div className="iptv-source-list">
-                {matched.map(provider => providerRow(provider, true))}
-                {webSources.map(source => <button type="button" key={source.id} disabled={busy || !selectableWebSources.includes(source)} onClick={() => chooseWeb(source)}>
-                  <span><strong>{source.label}</strong><small>{selectableWebSources.includes(source) ? 'Availability unknown' : 'Movie identity unavailable'}</small></span><Play size={18} />
-                </button>)}
-                {config.enabled && <button type="button" disabled={busy || !state.movie?.tmdb_id} onClick={async () => {
-                  const controller = beginRequest();
-                  try {
-                    await session.stopActive();
-                    if (!controller.signal.aborted) setYoutube(true);
-                  } catch (failure) { if (!controller.signal.aborted) setError(failure.message); }
-                  finally { if (!controller.signal.aborted) setBusy(false); }
-                }}><span><strong>YouTube</strong><small>Find full movies · runtime ±5%</small></span><Play size={18} /></button>}
-                {other.map(provider => providerRow(provider, false))}
-              </div>}
+              : <StreamSourceList items={choices} onChoose={choose => choose()} disabled={busy} />}
             {(busy || session.loading || availability.loading) && <div className="stream-source-status" role="status">
               <Loader2 size={18} className="spin" />{busy || session.loading ? 'Preparing selected source...' : 'Checking saved catalog...'}
             </div>}

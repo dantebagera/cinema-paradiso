@@ -1,7 +1,7 @@
 {
   "schema": "cinema-paradiso-player-build-v1",
-  "bundle_version": "0.1.37-qt6.10.3-mpv20260610-lgpl-cp2.8.5",
-  "player_version": "0.1.37",
+  "bundle_version": "0.1.38-qt6.10.3-mpv20260610-lgpl-cp3.1.0",
+  "player_version": "0.1.38",
   "ipc_protocol_version": 1,
   "mpv_version": "git-48e6c35c0e05",
   "mpv_commit": "48e6c35c0e056d9e4ff04b98e012416697736d8a",
@@ -18,7 +18,7 @@
     {
       "name": "Cinema Paradiso Player",
       "url": "https://github.com/dantebagera/cinema-paradiso",
-      "revision": "Cinema Paradiso 2.8.5 source distribution"
+      "revision": "Cinema Paradiso 3.1.0 checkout c5f97ed with approved 2026-11-29 native clock changes"
     },
     {
       "name": "Qt",

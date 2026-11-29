@@ -19,6 +19,12 @@ export const IPTV_MOVIE_CATEGORIES = [
   ['misc', 'Misc']
 ];
 
+export const IPTV_REVIEW_REASONS = [
+  ['choose_category', 'Category unknown'],
+  ['possible_match', 'Possible match'],
+  ['no_candidate', 'No candidate']
+];
+
 const MAX_FILTER_LENGTH = 512;
 const MOVIE_VIEW_IDS = new Set(IPTV_MOVIE_VIEWS.map(([id]) => id));
 const MOVIE_CATEGORY_IDS = new Set(IPTV_MOVIE_CATEGORIES.map(([id]) => id));

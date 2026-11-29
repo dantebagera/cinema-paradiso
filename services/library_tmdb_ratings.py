@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from datetime import date
+import math
 import threading
 import time
 from urllib.error import HTTPError
@@ -85,7 +86,7 @@ class LibraryTmdbRatings:
                 continue
             try:
                 payload = self._fetch(tmdb_id, config[0])
-                rating, votes = _vote_pair(payload, tmdb_id)
+                observation = tmdb_vote_observation(payload, tmdb_id, now)
             except HTTPError as error:
                 if error.code in {401, 403, 429}:
                     with self._lock:
@@ -95,8 +96,7 @@ class LibraryTmdbRatings:
             except (OSError, ValueError, TypeError):
                 next_checks[tmdb_id] = now + 300
             else:
-                observations[tmdb_id] = (record, rating, votes, now)
-                next_checks[tmdb_id] = now + _interval(record, votes, now)
+                observations[tmdb_id] = (record, observation)
 
         if self._config() != config:
             return
@@ -121,16 +121,27 @@ def _interval(record, votes, now):
 
 
 def _saved_due(record, now):
-    checked = record.get('tmdb_rating_checked_at') or record.get('updated_at') or 0
+    checked = rating_checked_at(record)
+    if not checked:
+        return 0
     votes = record.get('tmdb_vote_count') or record.get('vote_count') or 0
-    return float(checked) + _interval(record, votes, now)
+    return checked + _interval(record, votes, now)
 
 
-def _vote_pair(payload, tmdb_id):
+def rating_checked_at(record):
+    try:
+        checked = float(record.get('tmdb_rating_checked_at') or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return checked if math.isfinite(checked) and checked > 0 else 0
+
+
+def tmdb_vote_observation(payload, tmdb_id, checked_at):
     if not isinstance(payload, dict) or str(payload.get('id')) != tmdb_id:
         raise ValueError('TMDB response identity mismatch')
     score, votes = payload.get('vote_average'), payload.get('vote_count')
     if (isinstance(score, bool) or not isinstance(score, (int, float)) or not 0 <= score <= 10
             or type(votes) is not int or votes < 0):
         raise ValueError('Invalid TMDB vote data')
-    return (f'{score:.1f}' if votes and score else ''), votes
+    return {'tmdb_rating': f'{score:.1f}' if votes and score else '', 'tmdb_vote_count': votes,
+            'tmdb_rating_checked_at': checked_at}

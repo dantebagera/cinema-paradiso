@@ -41,7 +41,8 @@ const manualSections = [
       {
         "title": "Browse and resume",
         "items": [
-          "Continue Watching uses saved local playback progress for movies and TV episodes. Open the relevant Library item to inspect its files or versions.",
+          "Continue Watching opens on All. Choose Movies, Shows or Channels to filter the row. A local movie opens its saved file. A local show keeps its current episode action.",
+          "Resume returns to the saved time on the original source when seeking is supported. Reopen on a provider opens the same title or episode in its original player. Watch live tunes the channel to its current broadcast.",
           "Trending movies, upcoming titles, and trailers lead into details and discovery. Their presence does not mean you own a playable copy.",
           "Health counts link to Maintenance so you can investigate duplicates, low quality, unmatched files, and identity review."
         ]
@@ -59,7 +60,7 @@ const manualSections = [
         "items": [
           "Unavailable external feeds can leave saved suggestions or an error with a retry action. Check that integration before changing your library.",
           "A library health warning is information, not permission to remove files.",
-          "Continue Watching depends on reported playback progress; opening an external web stream does not establish local watch progress."
+          "Opening a website can add a Reopen card. Only measured playback supplies a time. Remove hides the displayed source, so an older eligible source for the same title can appear."
         ]
       }
     ]
@@ -315,7 +316,7 @@ const manualSections = [
   {
     "key": "iptv-metadata",
     "title": "IPTV metadata and matching",
-    "summary": "Use the selected provider’s metadata progress and Maintenance → IPTV → Unmatched to resolve listings after the first pass.",
+    "summary": "Use the selected provider’s metadata progress and Maintenance → IPTV → Review list to resolve listings after the first pass.",
     "details": [
       {
         "title": "Prepare and run the first pass",
@@ -328,7 +329,8 @@ const manualSections = [
       {
         "title": "Start ChatGPT matching",
         "items": [
-          "Select listings in Unmatched, review the provider, selected count, titles per request, and request allowance, then choose Start matching.",
+          "Review list shows each provider listing that needs a decision. Choose category, compare the suggested movies, or search for a match using the action on its card.",
+          "To start a scan, select listings in Review list. Check the selected count, titles per request and request allowance, then choose Start matching.",
           "Verified film matches apply automatically in new bulk sessions. Unresolved titles remain for review; classification and ordinary matching previews still require explicit Apply.",
           "The selected set belongs to the saved session. Finish or cancel it before starting a different selection; changing visible filters does not silently replace its work."
         ]
@@ -337,6 +339,7 @@ const manualSections = [
         "title": "Pause, continue, and review",
         "items": [
           "Pause matching retains saved progress. Continue resumes eligible work; a request-budget pause can require an additional allowance.",
+          "Scan results shows what happened during the saved scan. Open an outcome count to inspect those listings. Review list always shows the work remaining in the current catalog.",
           "Cancel matching stops future work; it does not undo matches already saved. Review reported failures before retrying.",
           "Manual choices and current source evidence are checked before writes. A plausible AI title alone is insufficient; Plays keep their classification, while Sports and Music are classification-only."
         ]
@@ -445,6 +448,7 @@ const manualSections = [
         "title": "Choose a movie source",
         "items": [
           "Pick a saved IPTV provider match or an available web source, then choose a specific IPTV version if prompted. Change source returns to the chooser.",
+          "Choose Just find it AI to search public watch pages with your connected ChatGPT account. Original audio appears first. Play in CP opens the video here, and Open website takes you to the watch page.",
           "Disabling web streaming does not disable IPTV. A Movie chooser can still offer saved IPTV sources; TV web episode links depend on the web streaming setting.",
           "“In catalog” refers to saved provider membership. “Catalog unavailable” means CP could not establish membership, not that the provider definitely lacks the movie."
         ]

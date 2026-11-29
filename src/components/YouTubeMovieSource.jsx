@@ -3,6 +3,7 @@ import Button from './ui/Button.jsx';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { fetchJson } from '../api/client.js';
+import { recordWebLaunch, webMovieTarget } from '../api/webHistory.js';
 import { toYouTubeEmbedUrl } from '../utils/appUtils.js';
 import { useAIProvider } from '../features/ai/AIProviderContext.jsx';
 import useAIJob from '../features/ai/useAIJob.js';
@@ -73,6 +74,15 @@ export default function YouTubeMovieSource({ movie, Player }) {
   }
 
   const failure = error || gpt.error || (gpt.job?.state === 'failed' ? gpt.job.message?.replaceAll('_', ' ') : '');
+  function remember(candidate, mode) {
+    return recordWebLaunch(webMovieTarget(movie), { kind: 'youtube', search_id: result.search_id,
+      video_id: candidate.video_id, mode });
+  }
+
+  function select(candidate) {
+    if (candidate.embeddable !== false) remember(candidate, 'embed');
+    setVideo(candidate);
+  }
   return <div className="youtube-movie-source">
     <div className="youtube-search-controls">
       <div><strong>YouTube</strong>
@@ -90,7 +100,7 @@ export default function YouTubeMovieSource({ movie, Player }) {
     {video ? <>
       <div className="youtube-search-controls">
         <Button type="button"  onClick={() => setVideo(null)}>Back to results</Button>
-        <ActionLink  href={video.url} target="_blank" rel="noopener noreferrer">Open on YouTube</ActionLink>
+        <ActionLink href={video.url} target="_blank" rel="noopener noreferrer" onClick={() => remember(video, 'browser')}>Open on YouTube</ActionLink>
       </div>
       {video.embeddable !== false ? <Player embedUrl={toYouTubeEmbedUrl(video.url)} title={video.title} />
         : <p className="stream-source-status">This video does not allow embedded playback. Open it on YouTube.</p>}
@@ -98,7 +108,7 @@ export default function YouTubeMovieSource({ movie, Player }) {
     </> : <div className="stream-source-stage">
       {result?.candidates.length > 0 && <>
         <p className="stream-source-status">{result.candidates.length} possible matches within ±5% of runtime. Choose a video to check the movie.</p>
-        <YouTubeVideoResults videos={result.candidates} disabled={busy} onChoose={setVideo} />
+        <YouTubeVideoResults videos={result.candidates} disabled={busy} onChoose={select} />
       </>}
       {result && !busy && !result.candidates.length && !failure && <p className="stream-source-status">No videos matched the ±5% runtime range in these results.</p>}
       {result && !result.has_more && <p className="stream-source-status">No more results for the current queries. You can use GPT to try different queries.</p>}

@@ -11,7 +11,8 @@ from services.iptv_movie_classifier import CATEGORIES
 
 ROOT = Path(__file__).resolve().parents[1] / 'resources/ai/chatgpt'
 SKILLS = {'F1': 'movie-curator', 'F2': 'ai-control', 'F3': 'movie-identity',
-          'F4': 'iptv-classification', 'F5': 'iptv-matching', 'F6': 'youtube-movie-search'}
+          'F4': 'iptv-classification', 'F5': 'iptv-matching', 'F6': 'youtube-movie-search',
+          'F7': 'movie-stream-search'}
 
 
 def object_schema(properties):
@@ -43,6 +44,7 @@ SCHEMAS = {
             'confidence': CONFIDENCE, 'evidence_summary': SUMMARY}), maximum=25)}),
     'F5': object_schema({'tmdb_id': {'type': 'integer', 'minimum': 0}}),
     'F6': object_schema({'queries': array_schema(TITLE, maximum=3), 'explanation': SUMMARY}),
+    'F7': None,  # Required hosted search returns a cited JSON message.
 }
 IPTV_HINT_SCHEMA = object_schema({'aliases': array_schema(TITLE, maximum=3)})
 IPTV_BULK_ROW_SCHEMA = object_schema({
@@ -78,6 +80,19 @@ IPTV_BULK_INSTRUCTIONS = (
 )
 IPTV_BULK_PROTOCOL_HASH = hashlib.sha256(
     (IPTV_BULK_INSTRUCTIONS + json.dumps(IPTV_BULK_ROW_SCHEMA, sort_keys=True)).encode()).hexdigest()
+IPTV_RETRY_INSTRUCTIONS = IPTV_BULK_INSTRUCTIONS + (
+    ' Some rows include previous_titles from an earlier interpretation and possible_titles from TMDB. '
+    'These are unconfirmed suggestions. Check them against the provider title and year. '
+    'Ignore unrelated suggestions and apply the same year and installment rules to these titles.')
+IPTV_RETRY_PROTOCOL_HASH = hashlib.sha256(
+    (IPTV_RETRY_INSTRUCTIONS + json.dumps(IPTV_BULK_ROW_SCHEMA, sort_keys=True)).encode()).hexdigest()
+IPTV_INTERPRETATION_INSTRUCTIONS = IPTV_RETRY_INSTRUCTIONS + (
+    ' A row may represent equivalent quality variants of one provider title. Read any detail_title and '
+    'detail_year as separate provider evidence. Preserve the original script and installment. Return '
+    'genuine original or translated names as search hints even if classification is uncertain. '
+    'Confidence rates the category only. CP independently verifies each listing against TMDB.')
+IPTV_INTERPRETATION_PROTOCOL_HASH = hashlib.sha256(
+    (IPTV_INTERPRETATION_INSTRUCTIONS + json.dumps(IPTV_BULK_ROW_SCHEMA, sort_keys=True)).encode()).hexdigest()
 
 IPTV_RECOVERY_BATCH = 10
 IPTV_RECOVERY_CHARACTERS = 32_000

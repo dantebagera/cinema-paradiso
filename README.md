@@ -115,7 +115,7 @@ Identity Review scans can be paused and resumed. Metadata changes require explic
 Discover is the online activity area.
 
 - **Explore Movies:** TMDB lists, genres, search, trailers, stream, sources.
-- **Browse Indexers:** Prowlarr latest/search results with selectable indexer source, resolution, seeders, size, and direct submission to the embedded qBittorrent client.
+- **Browse Providers · Indexers:** Choose a configured indexer or All indexers to load recent releases. Collapse the picker to keep the selected icon and name above the results. Search within the selected source and filter by resolution or sort by seeders, quality, year, or title.
 - **Pick My Movie:** ChatGPT or Ollama recommendations enriched with TMDB metadata and archive-aware actions.
 - **AI Control handoff:** AI-created find and list results reuse the same card-ready metadata and list workflows used by Discover.
 

@@ -245,7 +245,8 @@ class TVReadModel:
                          'Next episode is unknown until metadata is complete' if played and current is None else '')
         action = {'label': label, 'target': target(current),
                   'playable': bool(current and current['released'] and current['available'] and not current['reconciliation_required']),
-                  'reason': action_reason, 'position_ms': int(current['position_ms'] or 0) if current and label == 'Resume' else 0}
+                  'reason': action_reason, 'position_ms': int(current['position_ms'] or 0) if current and label == 'Resume' else 0,
+                  'duration_ms': current.get('duration_ms') if current and label == 'Resume' else None}
         shared = {'media_type': 'tv', 'year_range': year_range(series), 'status_label': status,
                   'season_count': sum(number > 0 for number in numbers), **coverage, 'primary_action': action,
                   'quality_label': next(iter(qualities)) if len(qualities) == 1 else 'Mixed quality' if qualities else ''}
@@ -272,7 +273,20 @@ class TVReadModel:
                       monitoring=monitoring, monitored_ids=monitored_ids or set())
         return TVSearch(self, None).library(payload, page, page_size, extras)
 
-    def continue_watching(self):
+    def continue_watching(self, limit=50):
         with self.repository.store.connection() as db:
-            ids = [row[0] for row in db.execute('SELECT DISTINCT e.series_id FROM episodes e JOIN playback_progress p ON p.episode_id=e.id WHERE p.hidden=0 ORDER BY p.last_played DESC LIMIT 50')]
-        return [{**item, 'path_key': f"tv:series:{item['id']}"} for item in (self.detail(value) for value in ids) if item['primary_action']['target']]
+            activity = db.execute('SELECT e.series_id, s.tmdb_id, MAX(p.last_played) AS latest FROM episodes e '
+                                  'JOIN series s ON s.id=e.series_id '
+                                  'JOIN playback_progress p ON p.episode_id=e.id WHERE p.hidden=0 '
+                                  'GROUP BY e.series_id ORDER BY latest DESC, e.series_id').fetchall()
+        items = []
+        context = self.repository.library_read_context(tmdb_ids=(tmdb for _, tmdb, _ in activity))
+        for series_id, _, latest in activity:
+            if series_id not in context.series_records:
+                continue
+            item = self.detail(series_id, read_context=context)
+            if item['primary_action']['target']:
+                items.append({**item, 'path_key': f'tv:series:{series_id}', 'last_played_at': latest})
+                if limit is not None and len(items) >= limit:
+                    break
+        return items

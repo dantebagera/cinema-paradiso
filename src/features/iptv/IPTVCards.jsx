@@ -1,10 +1,15 @@
 import Button from '../../components/ui/Button.jsx';
+import Badge from '../../components/ui/Badge.jsx';
+import SelectionCheckbox from '../../components/SelectionCheckbox.jsx';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { CheckSquare, Clapperboard, ExternalLink, Heart, Languages, ListPlus, Loader2, Play, WandSparkles, X } from 'lucide-react';
 import { iptvApi, iptvImage } from '../../api/iptv.js';
 import { PersonCreditCard, PersonBioModal, usePersonBiography } from '../../components/PersonCreditCard.jsx';
 import HorizontalCardRail from '../../components/HorizontalCardRail.jsx';
-import { MovieExpandedFacts, MovieKeywordRow } from '../../components/SharedMovieCards.jsx';
+import { MovieExpandedFacts, MovieKeywordRow, MovieExpandedCuration, MovieReviewsButton, MoviePlotDetailsButton, MoviePlayButton, PosterStateControls, PosterEditButton, PosterFavoriteButton } from '../../components/SharedMovieCards.jsx';
+import RelatedMovieRail from '../../components/RelatedMovieRail.jsx';
+import { IPTVMovieCardContext } from './useIPTVMovieCards.js';
+import { acceptedMovie, movieSelectionKey, mergeMovieCardDetails } from './iptvMovieCardState.js';
 import { UnifiedMovieCard } from '../../components/movie-card/MovieCard.jsx';
 import { useMediaCardArtwork } from '../../components/movie-card/cardArtwork.js';
 import { formatCount, movieKey } from '../../utils/appUtils.js';
@@ -32,9 +37,18 @@ export function movieGenreLabels(movie) {
   return values.map(movieChipLabel).filter(Boolean).slice(0, 3);
 }
 
-export function IPTVMovieCard({ providerId, movie, followed = [], selectedId, detail, detailLoading, onToggle, onPlay, onFavorite, onAddToList, onMatch, onRemoveMatch, locale = 'default', onLocale, selectable = false, checked = false, onSelect, reviewOnly = false }) {
-  const expanded = selectedId === movie.movie_key;
-  const current = expanded && detail ? { ...movie, ...detail } : movie;
+const reviewActions = { category: 'Choose category', compare: 'Compare matches', search: 'Search for match' };
+
+export function IPTVMovieCard({ providerId, movie, followed = [], selectedId, detail, detailLoading, onToggle, onPlay, onFavorite, onAddToList, onMatch, onRemoveMatch, locale = 'default', onLocale, selectable = false, checked = false, onSelect, reviewOnly = false, onReviewAction, reviewBusy = false }) {
+  const cards = useContext(IPTVMovieCardContext);
+  const browsing = Boolean(cards && !reviewOnly && !onReviewAction);
+  const expanded = selectedId === (movie.movie_key || movie.item_id);
+  const current = expanded ? mergeMovieCardDetails(movie, detail) : movie;
+  const identity = acceptedMovie(current);
+  const owned = !reviewOnly && cards?.ownedFor(current);
+  const sharedLists = cards?.listsFor(current) || [];
+  const play = () => cards && !reviewOnly ? cards.play(current) : onPlay(current);
+  const pending = Boolean(cards?.chooser?.loading && cards.chooser.movie.movie_key === movie.movie_key);
   const genres = movieGenreLabels(current);
   const languageLabel = current.languages?.map((row) => row.name || row.code).filter(Boolean).join(', ') || '';
   const countryLabel = current.countries?.map((row) => row.name || row.code).filter(Boolean).join(', ') || '';
@@ -48,42 +62,101 @@ export function IPTVMovieCard({ providerId, movie, followed = [], selectedId, de
   ].filter(Boolean);
   const statusLabel = movie.unmatched_reason || (movie.metadata_status === 'matched-manual' ? 'Manual match' : movie.metadata_status === 'matched-auto' ? 'Matched' : movie.metadata_status === 'error-retryable' || movie.metadata_status === 'error-terminal' ? 'Metadata failed' : movie.metadata_status === 'ambiguous' ? 'Ambiguous' : movie.metadata_status === 'unprocessed' ? 'Not processed' : movie.metadata_status === 'classified-non-film' ? 'Classified' : 'Unmatched');
   const isArabic = locale === 'ar-SA' || (locale === 'default' && current.display_locale === 'ar-SA');
-  const selectionControl = selectable ? <label className="iptv-card-selection" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={checked} onChange={onSelect} aria-label={`Select ${movie.provider_title || movie.name}`} /><CheckSquare size={15} /></label> : null;
+  const selectionControl = selectable ? <SelectionCheckbox checked={checked} onChange={onSelect} label={`Select ${movie.provider_title || movie.name}`} /> : null;
   return (
     <UnifiedMovieCard ratingsIdentity={movie.matched ? {tmdb_id: movie.tmdb_id} : null}
       title={mediaTitle(current)}
+      ownedBadge={Boolean(owned)}
       year={current.year || movie.year}
-      posterUrl={movie.matched ? (current.image_url || movie.image_url) : (movie.image_url ? iptvImage(providerId, 'movie', movie.item_id) : '')}
+      posterUrl={owned?.canonical_card?.canonical_metadata?.poster_url || (movie.matched ? (current.image_url || movie.image_url) : (movie.image_url ? iptvImage(providerId, 'movie', movie.item_id) : ''))}
       backdropUrl={movie.matched ? current.backdrop_url : undefined}
       rating={current.rating ? Number(current.rating).toFixed(1) : ''}
       voteCount={formatVoteCount(current.vote_count, { includeLabel: expanded })}
       chips={genres}
       mutedChips={sourceLabels}
+      statusLabel={onReviewAction ? '' : statusLabel}
       following={followed.some((item) => movieKey(item) === movieKey({ title: mediaTitle(movie), year: movie.year }))}
       expanded={expanded}
       selected={expanded}
       showPlayOverlay={!reviewOnly}
-      onPlay={() => onPlay(current)}
+      onPlay={play}
+      playPending={pending}
       onToggle={() => onToggle(movie)}
       className={`iptv-movie-card${selectable ? ' is-review-card' : ''}`}
-      cornerControls={<div className="iptv-movie-corner-actions">{selectionControl}<span className={`iptv-metadata-badge is-${String(movie.metadata_status || 'unmatched').replace(/[^a-z-]/g, '')}`}>{statusLabel}</span>{!reviewOnly && <><FavoriteButton item={movie} onFavorite={onFavorite} /><ListActionButton item={movie} onAddToList={onAddToList} /></>}</div>}
+      cornerControls={!browsing ? <div className="iptv-movie-corner-actions">{selectionControl}{!reviewOnly && <>
+        <FavoriteButton item={movie} onFavorite={onFavorite} /><ListActionButton item={movie} onAddToList={onAddToList} />
+      </>}</div> : <>
+        <PosterStateControls title={mediaTitle(current)}
+          watched={sharedLists.some(list => list.system_type === 'watched' || list.id === 'watched')}
+          watchlisted={sharedLists.some(list => list.system_type === 'watchlist' || list.id === 'watchlist')}
+          onToggleWatched={owned ? () => cards.toggleSystem(current, 'watched') : undefined}
+          onToggleWatchlist={identity && cards ? () => cards.toggleSystem(current, 'watchlist') : undefined} />
+        <PosterEditButton title={mediaTitle(current)} onEdit={owned && cards?.onEditPoster ? () => cards.onEditPoster(owned, identity) : undefined} />
+        <PosterFavoriteButton title={mediaTitle(current)} active={current.favorite} label="IPTV favorites" onToggle={() => onFavorite(current)} />
+        {cards && <SelectionCheckbox className="discover-selection-checkbox" checked={cards.selection.has(movieSelectionKey(providerId, current))}
+          onChange={checked => cards.toggleSelection(current, checked)} label={`Select ${movie.provider_title || mediaTitle(current)}`} />}
+      </>}
       headerActions={expanded && current.external_url ? <IPTVMovieExternalLink movie={current} /> : null}
       metadataActions={expanded && current.matched && onLocale ? <IPTVMovieLanguageToggle isArabic={isArabic} onLocale={onLocale} /> : null}
-      expandedFooter={expanded && !detailLoading && current.matched ? <IPTVPeopleCredits key={providerId} providerId={providerId} movie={current} directors={current.directors} cast={current.cast} /> : null}
+      expandedBody={expanded && !detailLoading && browsing ? <MovieExpandedCuration movie={{ ...current, title: mediaTitle(current) }} details={current} listsLabel="IPTV lists"
+        collection={identity ? current.collection : null} collectionStatus="empty"
+        itemLists={(current.list_ids || []).map(id => cards?.providerLists?.find(list => list.list_id === id)).filter(Boolean).map(list => ({ ...list, id: list.list_id }))}
+        onCollectionBrowse={identity && cards?.onCollectionBrowse ? collection => cards.onCollectionBrowse(identity, collection) : undefined}
+        onEditLists={() => onAddToList(current)} onListBrowse={cards?.onListBrowse}
+        emptyListText="Not in any IPTV list yet." /> : null}
+      expandedFooter={expanded && !detailLoading ? <>
+        {identity && <IPTVPeopleCredits key={providerId} providerId={providerId} movie={current} directors={current.directors} cast={current.cast} />}
+        {identity && browsing && <RelatedMovieRail movie={identity} />}
+        {current.matched && browsing && <details className="iptv-provider-details"><summary>Provider details</summary><ProviderMovieDetails current={current} movie={movie} />
+          {!reviewOnly && <MatchActions current={current} onMatch={onMatch} onRemoveMatch={onRemoveMatch} />}</details>}
+      </> : null}
     >
+      {onReviewAction && <>
+        <div className="card-actions"><Badge kind="status" size="compact" tone="warning">{statusLabel}</Badge>
+          {movie.playlist_name && <small dir="auto">{movie.playlist_name}</small>}</div>
+        {movie.review_action === 'compare' && movie.review_candidates?.[0]?.provenance === 'earlier-scan' &&
+          <small>From an earlier scan</small>}
+        <p className="movie-card-plot discover-plot-visible">{movie.review_reason_text}</p>
+        <div className="card-actions">
+          <Button type="button" variant="primary" size="compact" disabled={reviewBusy}
+            onClick={() => onReviewAction(movie)}>{reviewActions[movie.review_action]}</Button>
+        </div>
+      </>}
       {expanded ? detailLoading ? <div className="iptv-detail-loading"><Loader2 className="spin" size={17} /> Loading provider metadata...</div> : (
         <>
           <p className="movie-card-plot discover-plot-visible" dir={isArabic ? 'rtl' : 'auto'}>{current.plot || current.classification_review_reason || 'No plot supplied by the provider.'}</p>
           <MovieKeywordRow keywords={current.keywords} />
           {!reviewOnly && <div className="card-actions">
-            <Button variant="primary" type="button"  onClick={() => onPlay(current)}><Play size={15} /> {Number(current.source_count || 1) > 1 ? 'Choose source' : 'Play'}</Button>
-            <Button type="button"  onClick={() => onFavorite(current)}><Heart size={15} fill={current.favorite ? 'currentColor' : 'none'} /> {current.favorite ? 'Favorited' : 'Favorite'}</Button>
-            <Button type="button"  onClick={() => onAddToList(current)}><ListPlus size={15} /> Add to list</Button>
-            {onMatch && !['sports', 'music'].includes(current.category) ? <Button type="button"  onClick={() => onMatch(current)}><WandSparkles size={15} /> {current.matched ? 'Correct match' : 'Match metadata'}</Button> : null}
-            {current.matched && onRemoveMatch ? <Button type="button"  onClick={() => window.confirm('Remove this provider-local metadata match? Raw provider playback will remain available.') && onRemoveMatch(current)}><X size={15} /> Remove match</Button> : null}
+            <MoviePlayButton pending={pending} onPlay={play} />
+            {!browsing && <>
+              <Button type="button" onClick={() => onFavorite(current)}><Heart size={15} fill={current.favorite ? 'currentColor' : 'none'} /> {current.favorite ? 'Favorited' : 'Favorite'}</Button>
+              <Button type="button" onClick={() => onAddToList(current)}><ListPlus size={15} /> Add to list</Button>
+              <MatchActions current={current} onMatch={onReviewAction ? undefined : onMatch} onRemoveMatch={onRemoveMatch} />
+            </>}
+            {identity && browsing && <>
+              <Button type="button" onClick={() => cards?.onTrailer?.(identity, current.trailer_url || '')}><Clapperboard size={15} /> Trailer</Button>
+              <MovieReviewsButton movie={identity} />
+              <MoviePlotDetailsButton movie={{ ...current, title: mediaTitle(current) }} />
+            </>}
+            {!current.matched && browsing && <MatchActions current={current} onMatch={onMatch} />}
           </div>}
           <MovieExpandedFacts movie={current} details={current} />
-          <div className="iptv-expanded-provider-facts">
+          {(!current.matched || !browsing) && <ProviderMovieDetails current={current} movie={movie} />}
+        </>
+      ) : null}
+    </UnifiedMovieCard>
+  );
+}
+
+function MatchActions({ current, onMatch, onRemoveMatch }) {
+  return <>
+    {onMatch && current.movie_key && !['sports', 'music'].includes(current.category) && <Button type="button" onClick={() => onMatch(current)}><WandSparkles size={15} /> {current.matched ? 'Correct match' : 'Match metadata'}</Button>}
+    {current.matched && onRemoveMatch && <Button type="button" onClick={() => window.confirm('Remove this provider-local metadata match? Raw provider playback will remain available.') && onRemoveMatch(current)}><X size={15} /> Remove match</Button>}
+  </>;
+}
+
+function ProviderMovieDetails({ current, movie }) {
+  return <div className="iptv-expanded-provider-facts">
             <span>Provider playlist <strong dir="auto">{current.playlist_name || 'Unknown'}</strong></span>
             <span>Classification <strong>{current.category || 'unclassified'}</strong></span>
             <span>Sources <strong>{formatCount(current.source_count || current.sources?.length || 1)}</strong></span>
@@ -95,12 +168,7 @@ export function IPTVMovieCard({ providerId, movie, followed = [], selectedId, de
             {movie.unmatched_reason ? <span>Why it is unmatched <strong>{movie.unmatched_reason}</strong></span> :
               current.classification_review_reason && <span>Classification review <strong>{current.classification_review_reason}</strong></span>}
             {current.method ? <span>Match evidence <strong>{current.method} · {Number(current.confidence || 0).toFixed(1)}</strong></span> : null}
-            {current.collection?.name ? <span>Collection <strong dir="auto">{current.collection.name}</strong></span> : null}
-          </div>
-        </>
-      ) : null}
-    </UnifiedMovieCard>
-  );
+          </div>;
 }
 
 function IPTVMovieExternalLink({ movie }) {

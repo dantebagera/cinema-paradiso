@@ -205,18 +205,20 @@ def classify_source(title, playlist_name="", *, playlist_decision=None, manual_c
         )
     source = classify_title_evidence(title)
     playlist = playlist_decision if isinstance(playlist_decision, dict) else classify_playlist(playlist_name)
+    # Persisted playlist categories are lowercase; fresh decisions use display names.
+    playlist_category = _text(playlist.get("category")).capitalize()
     if source["category"] in CATEGORIES:
         evidence = dict(source["evidence"])
-        evidence["playlist_default"] = playlist.get("category", UNCLASSIFIED)
+        evidence["playlist_default"] = playlist_category if playlist_category in CATEGORIES else UNCLASSIFIED
         evidence["playlist_mixed"] = bool(playlist.get("mixed"))
         return {**source, "evidence": evidence}
     if (
-        playlist.get("category") in CATEGORIES
+        playlist_category in CATEGORIES
         and not playlist.get("mixed")
         and float(playlist.get("confidence") or 0) >= 0.9
     ):
         return _decision(
-            playlist["category"],
+            playlist_category,
             playlist["confidence"],
             "playlist-default",
             {

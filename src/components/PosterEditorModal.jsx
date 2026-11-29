@@ -3,6 +3,7 @@ import Badge from './ui/Badge.jsx';
 import DialogShell, { DialogHeader } from './ui/DialogShell.jsx';
 import { AlertTriangle, CheckCircle2, Film, Loader2, RotateCcw, Upload, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { announceLibraryChanged } from '../api/library.js';
 
 async function readJson(response) {
   const data = await response.json();
@@ -47,6 +48,7 @@ export default function PosterEditorModal({ item, onClose, onSaved, notify }) {
       });
       const result = await readJson(response);
       onSaved(result.override.poster_url, result.override);
+      announceLibraryChanged({ source: 'poster-edit', path: item.path });
       notify('Library poster override saved');
       onClose();
     } catch (saveError) {
@@ -67,6 +69,7 @@ export default function PosterEditorModal({ item, onClose, onSaved, notify }) {
       const response = await fetch('/api/library/posters/upload', { method: 'POST', body });
       const result = await readJson(response);
       onSaved(result.override.poster_url, result.override);
+      announceLibraryChanged({ source: 'poster-edit', path: item.path });
       notify('Local Library poster saved');
       onClose();
     } catch (uploadError) {
@@ -88,6 +91,7 @@ export default function PosterEditorModal({ item, onClose, onSaved, notify }) {
       });
       const result = await readJson(response);
       onSaved(result.poster_url || data.default_poster_url || '', {});
+      announceLibraryChanged({ source: 'poster-edit', path: item.path });
       notify('Library poster reset to metadata provider');
       onClose();
     } catch (resetError) {

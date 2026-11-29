@@ -25,6 +25,21 @@ def safe_code(value):
     return value if re.fullmatch(r'[a-z][a-z0-9_]{0,95}', value) else 'provider_error'
 
 
+def _web_search_rejected(payload, error):
+    if not isinstance(error, dict) or not any(tool.get('type') == 'web_search'
+                                              for tool in (payload or {}).get('tools', [])):
+        return False
+    code = error.get('code') or error.get('type')
+    if code in ('unsupported_tool', 'tool_not_supported', 'unsupported_tool_type', 'web_search_not_supported'):
+        return True
+    if code not in ('invalid_request_error', 'invalid_value', 'unsupported_value', 'unsupported_parameter',
+                    'unknown_parameter', 'permission_denied', 'model_not_supported'):
+        return False
+    return (str(error.get('param', '')).startswith(('tools', 'tool_choice', 'include')) or
+            'web_search' in str(error.get('message', '')).lower() or
+            'web search' in str(error.get('message', '')).lower())
+
+
 class ChatGPTError(Exception):
     """Deliberately excludes arbitrary server text, request bodies and credentials."""
     def __init__(self, code, *, status=None, request_id=None, retry_after=None):
@@ -90,6 +105,8 @@ class PublicOpenAIHTTP:
                     data = json.loads(response.read(65536))
                     error = data.get('error', {})
                     code = (error.get('code') or error.get('type')) if isinstance(error, dict) else error
+                    if _web_search_rejected(payload, error):
+                        code = 'web_search_unavailable'
                 except (ValueError, AttributeError):
                     code = 'http_error'
                 retry_after = response.getheader('Retry-After')
@@ -197,10 +214,12 @@ class ChatGPTTransport:
                 and isinstance(m.get('slug'), str) and m['slug']]
 
     def run(self, selection, *, instructions, input_items, tools, cancel, on_text_delta=None,
-            recover_completed_text=False, admit_request=None, reserve_request=None):
+            recover_completed_text=False, admit_request=None, reserve_request=None, required_web_search=False):
         if cancel.is_set():
             raise ChatGPTError('cancelled')
         if not selection.model or not isinstance(input_items, list) or (recover_completed_text and tools):
+            raise ChatGPTError('invalid_request')
+        if required_web_search and (tools or recover_completed_text):
             raise ChatGPTError('invalid_request')
         if any(item.get('role') == 'system' for item in input_items):
             raise ChatGPTError('unsupported_system_message')
@@ -221,9 +240,12 @@ class ChatGPTTransport:
                 aliases.setdefault(tool['name'], []).append(full_name)
         if tools:
             payload['tools'] = tools
+        if required_web_search:
+            payload.update(tools=[{'type': 'web_search', 'external_web_access': True}],
+                           tool_choice='required', include=['web_search_call.action.sources'])
         self.on_phase('waiting_slot' if recover_completed_text else 'connecting')
         with self.inference_slot(cancel):
-            retries = 0 if recover_completed_text else self.max_retries
+            retries = 0 if recover_completed_text or required_web_search else self.max_retries
             for attempt in range(retries + 1):
                 if cancel.is_set():
                     raise ChatGPTError('cancelled')
@@ -334,6 +356,8 @@ class ChatGPTTransport:
                     if kind in ('response.failed', 'response.incomplete', 'error'):
                         error = response.get('error') or event.get('error') or event
                         code = error.get('code')
+                        if _web_search_rejected(payload, error):
+                            code = 'web_search_unavailable'
                         if recover_completed_text:
                             code = code or (response.get('incomplete_details') or {}).get('reason') or error.get('type')
                         raise ChatGPTError(code or kind.replace('.', '_'))

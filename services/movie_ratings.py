@@ -160,7 +160,10 @@ class MovieRatingsService:
                     record = None
                 allowed = bool(record and (is_owned or available))
                 state, retry = self._states.get(_demand_key(ident), ('missing', 0))
-                if allowed: state = 'ready'
+                if allowed:
+                    # Keep displaying the saved observation while the card polls for its refresh.
+                    if state != 'pending':
+                        state = 'ready'
                 elif not cache_available: state = 'unavailable'
                 elif not all(self._fingerprint) or self._plex_state == 'unavailable': state = 'unavailable'
                 result[key] = {'state': state, 'owned': is_owned, 'display_allowed': allowed,
@@ -277,6 +280,33 @@ class MovieRatingsService:
             finally:
                 with self._condition: self._active = None
 
+    def _owned_rows(self, base, token, owned, accepted):
+        rating_key = str(owned.get('rating_key') or '')
+        if rating_key.isdigit():
+            payload = self.transport(base, token, '/library/metadata/' + rating_key)
+            return payload.get('MediaContainer', {}).get('Metadata', [])
+
+        if accepted.get('plex_guid'):
+            selector = {'guid': accepted['plex_guid']}
+        elif owned.get('path'):
+            selector = {'file=': owned['path']}
+        else:
+            return None
+
+        # The selector only locates a local Plex record. Accepted movie IDs authorize its scores.
+        payload = self.transport(base, token, '/library/all', params={
+            **selector, 'type': 1, 'includeGuids': 1,
+            'X-Plex-Container-Start': 0, 'X-Plex-Container-Size': 2,
+        })
+        container = payload.get('MediaContainer', {})
+        rows = container.get('Metadata', [])
+        if len(rows) != 1 or int(container.get('totalSize', len(rows))) != 1:
+            return []
+        row = rows[0]
+        if not isinstance(row, dict) or row.get('type') != 'movie' or not str(row.get('ratingKey') or '').isdigit():
+            return []
+        return rows
+
     def _resolve(self, ident, epoch):
         with self._condition:
             if epoch != self.store.epoch or self.clock() < self._retry: return
@@ -292,11 +322,10 @@ class MovieRatingsService:
             lease = self._local_lease
         try:
             if owned is not None:
-                rating_key = str(owned.get('rating_key') or '')
-                if not rating_key.isdigit():
+                rows = self._owned_rows(base, token, owned, accepted)
+                if rows is None:
                     with self._condition: self._states[_demand_key(ident)] = ('missing', self.clock()+3600)
                     return
-                payload = self.transport(base, token, '/library/metadata/' + rating_key)
                 source = 'local_saved'
                 local_checked = True
             else:
@@ -315,7 +344,7 @@ class MovieRatingsService:
                 else:
                     payload = self.transport('https://metadata.provider.plex.tv', token, '/library/metadata/' + ident['plex_guid'].rsplit('/', 1)[-1])
                 source = 'online_cache'
-            rows = payload.get('MediaContainer', {}).get('Metadata', [])
+                rows = payload.get('MediaContainer', {}).get('Metadata', [])
             matches = [row for row in rows if isinstance(row, dict) and matches_identity(ident, row) and matches_identity(accepted, row)]
             with self._condition:
                 if epoch != self.store.epoch or self._stopped: return

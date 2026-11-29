@@ -1,26 +1,35 @@
 import sqlite3
 from flask import Response, jsonify, request, send_file, stream_with_context
 
+from .ai_jobs import IPTVReviewEvidence
+from .ai_routes import local_json
 from .iptv_provider_manager import IPTVProviderManager
+from .iptv_movie_store import IPTVSelectionError
 
 from .iptv_tmdb import IPTVTMDBClient, IPTVTMDBError
 from .iptv_xtream import XtreamError
+from .iptv_service import IPTVSeekUnavailable
 from .tmdb_people import normalize_tmdb_person_details
 
 
-def _iter_upstream_chunks(upstream, chunk_size=64 * 1024):
+def _iter_upstream_chunks(upstream, chunk_size=64 * 1024, on_complete=None):
     reader = getattr(upstream, "read1", None) or upstream.read
+    received = 0
     try:
         while True:
             chunk = reader(chunk_size)
             if not chunk:
+                if on_complete:
+                    on_complete(received)
                 break
+            received += len(chunk)
             yield chunk
     finally:
         upstream.close()
 
 
-def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama', data_root_provider=None):
+def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama', data_root_provider=None,
+                         review_account=None, review_jobs=None):
     def current_manager():
         return manager_provider() if callable(manager_provider) else manager_provider
 
@@ -34,6 +43,14 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
         if data_root_provider is not None:
             return data_root_provider()
         return current_manager().root.parent
+
+    def evidence_reader(provider_id):
+        return IPTVReviewEvidence(provider_id, review_account, review_jobs) if review_account and review_jobs else None
+
+    def authorize_review(revision):
+        if isinstance(revision, dict) and revision.get('account_id'):
+            if not review_account or revision['account_id'] != review_account():
+                raise IPTVSelectionError('iptv_review_changed', 'The account changed. Refresh the review list.')
 
     def valid_movie_id(value):
         return type(value) is int and 0 < value <= 2147483647
@@ -79,6 +96,8 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     def error_response(error, provider_id="", status=400):
         if isinstance(error, KeyError):
             status = 404
+        elif getattr(error, 'code', None) == 'iptv_review_changed':
+            status = 409
         message = current_manager().redacted_error(error, provider_id).strip("'")
         return jsonify({"error": message}), status
 
@@ -155,10 +174,12 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
         except (KeyError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
-    @app.post("/api/iptv/providers/selection")
+    @app.route("/api/iptv/providers/selection", methods=["GET", "POST"])
     def iptv_provider_selection():
         data = request.get_json(silent=True) or {}
         try:
+            if request.method == "GET":
+                return jsonify(provider=current_manager().selected_provider())
             return jsonify(current_manager().set_selection(data.get("provider_id")))
         except (KeyError, ValueError, RuntimeError) as error:
             return error_response(error, str(data.get("provider_id") or ""))
@@ -266,9 +287,11 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     @app.get("/api/iptv/providers/<provider_id>/movies/metadata/status")
     def iptv_movie_metadata_status(provider_id):
         try:
-            return jsonify(movie_service(provider_id).metadata_status(
+            status = movie_service(provider_id).metadata_status(
                 control_only=request.args.get("control_only", "").strip().lower() in {"1", "true", "yes"}
-            ))
+            )
+            handoffs = getattr(current_manager(), 'handoffs', None)
+            return jsonify(handoffs.add_job_progress(status, provider_id) if handoffs else status)
         except (KeyError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
@@ -285,21 +308,29 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
                     "review_scope": request.args.get("review_scope", ""),
                     "review_reason": request.args.get("review_reason", ""),
                 },
+                evidence_reader=evidence_reader(provider_id),
             ))
+        except sqlite3.Error:
+            return jsonify(error='The provider movie catalog could not be read. Try again.'), 503
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
     @app.post("/api/iptv/providers/<provider_id>/movies/classification/preview")
     def iptv_movie_classification_preview(provider_id):
         try:
-            return jsonify(movie_service(provider_id).classification_preview(request.get_json(silent=True) or {}))
+            data = request.get_json(silent=True) or {}
+            authorize_review(data.get('review_revision'))
+            return jsonify(movie_service(provider_id).classification_preview(data, evidence_reader=evidence_reader(provider_id)))
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
     @app.post("/api/iptv/providers/<provider_id>/movies/classification/apply")
     def iptv_movie_classification_apply(provider_id):
         try:
-            return jsonify(movie_service(provider_id).classification_apply(request.get_json(silent=True) or {}))
+            data = request.get_json(silent=True) or {}
+            authorize_review(data.get('review_revision'))
+            return jsonify(movie_service(provider_id).classification_apply(data, evidence_reader=evidence_reader(provider_id),
+                                                                          authorize_review=authorize_review))
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
@@ -309,7 +340,8 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
             return jsonify({'error': 'Use the selected provider job endpoint', 'code': 'ai_job_endpoint_required',
                 'endpoint': f'/api/iptv/providers/{provider_id}/movies/ai/match-jobs'}), 409
         try:
-            return jsonify(movie_service(provider_id).create_match_job(request.get_json(silent=True) or {}))
+            return jsonify(movie_service(provider_id).create_match_job(request.get_json(silent=True) or {},
+                evidence_reader=evidence_reader(provider_id)))
         except (KeyError, TypeError, ValueError, RuntimeError, IPTVTMDBError) as error:
             return error_response(error, provider_id)
 
@@ -385,6 +417,21 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
         except (KeyError, TypeError, ValueError, RuntimeError) as error:
             return error_response(error, provider_id)
 
+    @app.put("/api/iptv/providers/<provider_id>/movies/enrichment/automatic-maintenance")
+    @local_json
+    def iptv_automatic_maintenance(data, provider_id):
+        if set(data) != {'enabled'} or type(data['enabled']) is not bool:
+            return jsonify(error='Supply an On or Off setting.'), 400
+        try:
+            manager = current_manager()
+            if not manager.handoffs:
+                return jsonify(error='Automatic matching is unavailable.'), 503
+            owner = manager.movie_service(provider_id)
+            manager.handoffs.set_enabled(owner, data['enabled'])
+            return jsonify(manager.handoffs.add_job_progress(owner.metadata_status(control_only=True), provider_id))
+        except (KeyError, ValueError, RuntimeError) as error:
+            return error_response(error, provider_id)
+
     @app.post("/api/iptv/providers/<provider_id>/movies/enrichment/<action>")
     def iptv_movie_enrichment(provider_id, action):
         data = request.get_json(silent=True) or {}
@@ -432,10 +479,28 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     @app.get("/api/iptv/providers/<provider_id>/movies/<movie_key>/match/search")
     def iptv_movie_match_search(provider_id, movie_key):
         try:
-            return jsonify(movie_service(provider_id).manual_search(
+            play_review = request.args.get('review_play') == '1'
+            account = request.args.get('review_account_id', '') if play_review else None
+            if play_review:
+                if not account:
+                    raise IPTVSelectionError('iptv_review_changed', 'Refresh the saved scan before searching.')
+                authorize_review({'account_id': account})
+            result = movie_service(provider_id).manual_search(
                 movie_key, request.args.get("q", ""), request.args.get("year", 0),
                 tmdb_id=request.args.get("tmdb_id"),
-            ))
+                **({'review_play_account': account} if play_review else {}))
+            if play_review:
+                authorize_review(result['review_revision'])
+            return jsonify(result)
+        except (KeyError, TypeError, ValueError, RuntimeError, IPTVTMDBError) as error:
+            return error_response(error, provider_id)
+
+    @app.get("/api/iptv/providers/<provider_id>/movies/<movie_key>/match/compare")
+    def iptv_movie_match_compare(provider_id, movie_key):
+        try:
+            result = movie_service(provider_id).compare_review_matches(movie_key, evidence_reader=evidence_reader(provider_id))
+            authorize_review(result['review_item']['review_revision'])
+            return jsonify(result)
         except (KeyError, TypeError, ValueError, RuntimeError, IPTVTMDBError) as error:
             return error_response(error, provider_id)
 
@@ -450,8 +515,12 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
                     reprocess=request.args.get("reprocess", "").lower() in {"1", "true", "yes"},
                 )
                 return jsonify({"success": True})
+            revision = data.get('review_revision')
+            authorize_review(revision)
             next_key = provider_movies.manual_match(movie_key, data.get("tmdb_id"),
-                expected_category=data.get("expected_category"), expected_generation=data.get("catalog_generation"))
+                expected_category=data.get("expected_category"), expected_generation=data.get("catalog_generation"),
+                **({'review_revision': revision, 'authorize_review': authorize_review,
+                    'expected_candidate': data.get('expected_candidate')} if revision is not None else {}))
             return jsonify({"success": True, "movie_key": next_key})
         except (KeyError, TypeError, ValueError, RuntimeError, IPTVTMDBError) as error:
             return error_response(error, provider_id)
@@ -477,12 +546,13 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     @app.get("/api/iptv/providers/<provider_id>/favorites")
     def iptv_favorites(provider_id):
         try:
-            return jsonify(service(provider_id).list_favorites(
+            page = service(provider_id).list_favorites(
                 kind=request.args.get("kind", ""),
                 query=request.args.get("q", ""),
                 page=request.args.get("page", 1),
                 page_size=request.args.get("page_size", 60),
-            ))
+            )
+            return jsonify(movie_service(provider_id).favorite_cards(page))
         except (KeyError, TypeError, ValueError) as error:
             return error_response(error, provider_id)
 
@@ -504,7 +574,8 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     def iptv_favorite(provider_id, kind, item_id):
         data = request.get_json(silent=True) or {}
         try:
-            favorite = service(provider_id).set_favorite(kind, item_id, bool(data.get("favorite", True)))
+            favorite = (movie_service(provider_id).set_source_favorite(item_id, bool(data.get("favorite", True)))
+                        if kind == 'movie' else service(provider_id).set_favorite(kind, item_id, bool(data.get("favorite", True))))
             return jsonify({"success": True, "favorite": favorite})
         except (KeyError, ValueError) as error:
             return error_response(error, provider_id)
@@ -569,14 +640,24 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     def iptv_history(provider_id, kind, item_id):
         data = request.get_json(silent=True) or {}
         try:
-            service(provider_id).store.update_history(
-                kind,
-                item_id,
-                data.get("position_seconds"),
-                data.get("duration_seconds"),
-                data.get("completed"),
-            )
+            owner = service(provider_id)
+            if "token" in data:
+                return jsonify({"success": True, "changed": owner.record_playback(kind, item_id, data)})
+            # Older served clients write only their existing Recent history.
+            owner.store.update_history(kind,item_id,data.get("position_seconds"),data.get("duration_seconds"),
+                                       data.get("completed"),account_key=owner.provider_key())
             return jsonify({"success": True})
+        except (KeyError, TypeError, ValueError) as error:
+            return error_response(error, provider_id)
+
+    @app.post("/api/iptv/providers/<provider_id>/history/hide")
+    def iptv_hide_history(provider_id):
+        data = request.get_json(silent=True) or {}
+        try:
+            owner = service(provider_id)
+            changed = owner.store.hide_home(data["account_key"], data["kind"], data["item_id"],
+                                            data.get("parent_id") or "", data.get("revision"), data.get("generation"))
+            return jsonify({"success": True, "changed": changed})
         except (KeyError, TypeError, ValueError) as error:
             return error_response(error, provider_id)
 
@@ -586,6 +667,13 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
             return jsonify({"items": service(provider_id).recent(request.args.get("limit", 12))})
         except (KeyError, TypeError, ValueError) as error:
             return error_response(error, provider_id)
+
+    @app.get("/api/iptv/providers/<provider_id>/history/image/<key>")
+    def iptv_saved_artwork(provider_id, key):
+        try:
+            return send_file(service(provider_id).history_image(key), max_age=86400, conditional=True)
+        except (KeyError, FileNotFoundError):
+            return "", 404
 
     @app.get("/api/iptv/providers/<provider_id>/image/<kind>/<item_id>")
     def iptv_image(provider_id, kind, item_id):
@@ -610,8 +698,13 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
                 data.get("item_id"),
                 data.get("extension"),
                 data.get("title"),
-                local_base_url=local_base_url,
+                local_base_url=local_base_url, intent=data.get("intent", "normal"),
+                parent_id=data.get("parent_id", ""), account_key=data.get("account_key", ""),
+                expected_tmdb_id=data.get("expected_tmdb_id"),
+                expected_target={k: data[k] for k in ("season_number", "episode_number", "epg_channel_id") if k in data},
             ))
+        except IPTVSeekUnavailable as error:
+            return jsonify({"error":{"code":"iptv_seek_unavailable","message":str(error)}}), 409
         except (KeyError, ValueError, RuntimeError, XtreamError) as error:
             return error_response(error, provider_id)
 
@@ -628,7 +721,8 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
     @app.get("/api/iptv/providers/<provider_id>/upstream/<token>")
     def iptv_playback_upstream(provider_id, token):
         try:
-            upstream = service(provider_id).open_upstream(token, request.headers.get("Range", ""))
+            owner = service(provider_id)
+            upstream = owner.open_upstream(token, request.headers.get("Range", ""))
         except (KeyError, FileNotFoundError):
             return "", 404
         headers = {}
@@ -637,7 +731,7 @@ def register_iptv_routes(app, manager_provider, *, ai_provider=lambda: 'ollama',
             if value:
                 headers[name] = value
         return Response(
-            stream_with_context(_iter_upstream_chunks(upstream)),
+            stream_with_context(_iter_upstream_chunks(upstream, on_complete=lambda size: owner.confirm_asset_read(token, upstream, size))),
             status=getattr(upstream, "status", 200),
             content_type=upstream.headers.get("Content-Type", "application/octet-stream"),
             headers=headers,

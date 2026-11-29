@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from functools import partial
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from .iptv_metadata_settings import IPTVMetadataSettings
 from .iptv_movie_service import IPTVMovieService
 from .iptv_movie_store import IPTVMovieStore
 from .iptv_service import IPTVService
+from .iptv_store import IPTVStore
 from .iptv_xtream import normalize_server_url
 
 
@@ -113,7 +115,8 @@ def _tree_facts(path):
 
 
 class IPTVProviderManager:
-    def __init__(self, user_data_dir, ffmpeg_path=None, migrate_legacy=True):
+    def __init__(self, user_data_dir, ffmpeg_path=None, migrate_legacy=True, *, handoffs=None):
+        self.handoffs = handoffs
         self.root = (Path(user_data_dir).resolve() / "iptv").resolve()
         self.providers_root = self.root / "providers"
         self.backups_root = self.root / "migration-backups"
@@ -207,6 +210,34 @@ class IPTVProviderManager:
         return root, registry
 
     @classmethod
+    def home_history_sources(cls, user_data_dir):
+        root, registry = cls._read_provider_registry(user_data_dir)
+        return {record["provider_id"]: partial(cls._home_history, root, record)
+                for record in registry["providers"]}
+
+    @classmethod
+    def _home_history(cls, root, record):
+        provider = record["provider_id"]
+        path = cls._validated_provider_path(root / "providers", provider)
+        config = json.loads((path / "provider.json").read_text(encoding="utf-8-sig"))
+        account = IPTVService.account_key(config)
+        if not account:
+            raise ValueError("Provider account is unavailable")
+        rows = IPTVStore.home_history(path / "iptv.sqlite", account, provider, record["name"])
+        movies = [row for row in rows if row["media_type"] == "movie" and row["available"]]
+        identities = IPTVMovieStore.history_identities(path, provider, [row["source"]["item_id"] for row in movies])
+        for row in movies:
+            current = identities.get(row["source"]["item_id"])
+            if row["tmdb_id"] and current and row["tmdb_id"] != current:
+                row["available"] = False
+                if "/history/image/" not in row["poster_url"]:
+                    row["poster_url"] = ""
+            else:
+                row["tmdb_id"] = row["tmdb_id"] or current
+            row["source"]["expected_tmdb_id"] = row["tmdb_id"]
+        return rows
+
+    @classmethod
     def movie_availability(cls, user_data_dir, tmdb_ids):
         root, registry = cls._read_provider_registry(user_data_dir)
         pending = []
@@ -235,17 +266,16 @@ class IPTVProviderManager:
                 return provider
         raise KeyError("IPTV provider was not found")
 
+    def _new_service(self, provider_id):
+        return IPTVService(self._provider_path(provider_id), provider_id, ffmpeg_path=self.ffmpeg_path,
+                           on_catalog_committed=self._catalog_committed)
+
     def service(self, provider_id):
         with self._lock:
             record = self._record(provider_id)
             service = self._services.get(record["provider_id"])
             if service is None:
-                service = IPTVService(
-                    self._provider_path(record["provider_id"]),
-                    record["provider_id"],
-                    ffmpeg_path=self.ffmpeg_path,
-                    on_catalog_committed=self._catalog_committed,
-                )
+                service = self._new_service(record["provider_id"])
                 self._services[record["provider_id"]] = service
             return service
 
@@ -259,9 +289,19 @@ class IPTVProviderManager:
                     record["provider_id"],
                     self.service(record["provider_id"]),
                     self.metadata_settings,
+                    maintenance_handoffs=self.handoffs,
                 )
+                if self.handoffs:
+                    movie_service.handoff_binding_factory = self.handoffs.provider.iptv_handoff_binding
+                    movie_service.on_handoff_ready = lambda identity: self.handoffs.recover(self, provider_id=identity)
                 self._movie_services[record["provider_id"]] = movie_service
             return movie_service
+
+    def providers_with_pending_maintenance(self, *, include_collecting=False):
+        with self._lock:
+            ids = [record['provider_id'] for record in self._registry['providers']]
+        return [identity for identity in ids if IPTVMovieStore.has_pending_maintenance(
+            self._provider_path(identity), include_collecting=include_collecting)]
 
     def _catalog_committed(self, provider_id):
         """Begin TMDB-free provider-local projection after raw sync commits."""
@@ -321,6 +361,11 @@ class IPTVProviderManager:
                 "count": len(providers),
             }
 
+    def selected_provider(self):
+        with self._lock:
+            selected_id = self._registry["last_selected_provider_id"]
+            return self.get_provider(selected_id) if selected_id else None
+
     def get_provider(self, provider_id):
         with self._lock:
             return self._summary(self._record(provider_id))
@@ -344,7 +389,7 @@ class IPTVProviderManager:
             }
             service = None
             try:
-                service = IPTVService(provider_root, provider_id, ffmpeg_path=self.ffmpeg_path)
+                service = self._new_service(provider_id)
                 service.save_config(normalized, clean_username, password, allow_insecure_tls)
                 next_registry = {
                     **self._registry,
@@ -485,6 +530,8 @@ class IPTVProviderManager:
         return self.metadata_settings.redact(message)[:300]
 
     def close(self):
+        if self.handoffs:
+            self.handoffs.close()
         with self._lock:
             movie_services = list(self._movie_services.values())
             self._movie_services.clear()

@@ -11,6 +11,7 @@ from pathlib import Path
 from services.catalog_store import CatalogError, CatalogStore, _bool, _json_text, _number, _text
 from services.canonical_catalog import CANONICAL_CARD_FIELDS, CANONICAL_CONTRACT_VERSION
 from services.media_file_facts import FILE_FACTS_VERSION, QUALITY_CLASSIFIER_VERSION
+from services.library_tmdb_ratings import rating_checked_at
 
 
 CORE_DOCUMENTS = {
@@ -59,6 +60,25 @@ def _document_domain(name):
     if name in {'user_lists.json', 'user_collections.json', 'followed_releases.json'}:
         return 'curation'
     return 'catalog'
+
+
+def _merge_tmdb_votes(current, incoming):
+    checked = rating_checked_at(current)
+    incoming_checked = rating_checked_at(incoming)
+    keep_verified = checked and incoming_checked <= checked
+    keep_legacy = (not incoming_checked and (current.get('tmdb_rating') or current.get('vote_average'))
+                   and not (incoming.get('tmdb_rating') or incoming.get('vote_average')))
+    if keep_verified or keep_legacy:
+        for field in ('tmdb_rating', 'tmdb_vote_count', 'vote_average', 'vote_count', 'tmdb_rating_checked_at'):
+            if field in current:
+                incoming[field] = current[field]
+            else:
+                incoming.pop(field, None)
+    elif incoming_checked and 'tmdb_rating' in incoming and 'tmdb_vote_count' in incoming:
+        if 'vote_average' in incoming:
+            incoming['vote_average'] = float(incoming.get('tmdb_rating') or 0)
+        if 'vote_count' in incoming:
+            incoming['vote_count'] = incoming['tmdb_vote_count']
 
 
 def catalog_database_path(user_data_dir, local_app_data=None):
@@ -655,20 +675,18 @@ class CatalogRepository:
         with self._lock:
             records = self.get_records(name, observations)
             updates = {}
-            for tmdb_id, (expected, rating, votes, checked_at) in observations.items():
+            changed = []
+            for tmdb_id, (expected, observation) in observations.items():
                 current = records.get(tmdb_id)
                 if current is None or current != expected:
                     continue
-                if (current.get('tmdb_rating'), current.get('tmdb_vote_count')) == (rating, votes):
-                    continue
-                updated = {**current, 'tmdb_rating': rating, 'tmdb_vote_count': votes,
-                           'tmdb_rating_checked_at': checked_at}
-                if 'vote_average' in updated:
-                    updated['vote_average'] = float(rating or 0)
-                if 'vote_count' in updated:
-                    updated['vote_count'] = votes
+                rating, votes = observation['tmdb_rating'], observation['tmdb_vote_count']
+                updated = {**current, **observation}
+                if (current.get('tmdb_rating'), current.get('tmdb_vote_count')) != (rating, votes):
+                    changed.append(tmdb_id)
                 updates[tmdb_id] = updated
-            return list(self.upsert_records(name, updates))
+            self.upsert_records(name, updates)
+            return changed
 
     def get_record(self, name, key, fallback=None):
         name = str(name).replace("\\", "/")
@@ -826,6 +844,7 @@ class CatalogRepository:
 
         with self._lock, self.store.transaction() as connection:
             material_change = False
+            projection_keys = []
             for key, record in records.items():
                 current = connection.execute(
                     f"SELECT raw_json FROM {table} WHERE {key_column} = ?",
@@ -835,6 +854,14 @@ class CatalogRepository:
                     current_record = json.loads(current[0]) if current else None
                 except (TypeError, ValueError):
                     current_record = None
+                if name == 'app_metadata/tmdb_metadata.json' and current_record:
+                    _merge_tmdb_votes(current_record, record)
+                    if ('tmdb_rating_checked_at' in record and
+                            record == {**current_record, 'tmdb_rating_checked_at': record['tmdb_rating_checked_at']}):
+                        # Only the next check is affected. Avoid rebuilding credits and playback links.
+                        self._upsert_record(connection, name, key, record)
+                        continue
+                projection_keys.append(key)
                 if name == 'app_metadata/files.json':
                     record.pop('_ingestion_retry', None)
                     if current_record and '_ingestion_retry' in current_record:
@@ -842,8 +869,9 @@ class CatalogRepository:
                 if current_record is None or card_payload(current_record) != card_payload(record):
                     material_change = True
                 self._upsert_record(connection, name, key, record)
-            self.store.canonical.sync_changes(connection, name, records.keys())
-            if name in {
+            if projection_keys:
+                self.store.canonical.sync_changes(connection, name, projection_keys)
+            if projection_keys and name in {
                 "app_metadata/files.json",
                 "app_metadata/tmdb_metadata.json",
                 "app_metadata/plex_metadata.json",

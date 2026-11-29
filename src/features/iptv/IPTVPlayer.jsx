@@ -19,14 +19,14 @@ function loadPlayerModule() {
   return playerModule;
 }
 
-export default function IPTVPlayer({ playback, compact = false, onClose }) {
+export default function IPTVPlayer({ playback, compact = false, onClose, onUnavailable }) {
   const videoRef = useRef(null);
   const [state, setState] = useState('loading');
   const [error, setError] = useState('');
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !playback?.manifest_url) return undefined;
+    if (!video || !playback?.token) return undefined;
     let hls;
     let closed = false;
     let moduleRetryTimer;
@@ -37,6 +37,49 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
     let networkRecoveryAttempts = 0;
     let mediaRecoveryAttempts = 0;
     const live = playback.kind === 'live';
+    let sequence = 0;
+    let played = false;
+    let ended = false;
+    let lastRequest = Promise.resolve();
+    let flush;
+    const report = (event) => {
+      if (!played || ended || flush || !Number.isFinite(video.currentTime)) return lastRequest;
+      if (live && event !== 'playing') return lastRequest;
+      const position = live ? 0 : (playback.timeline_origin || 0) + video.currentTime;
+      const payload = {
+        token: playback.token, parent_id: playback.parent_id || '', sequence: ++sequence,
+        event, position_seconds: position,
+      };
+      const send = () => iptvApi.history(playback.provider_id, playback.kind, playback.item_id, payload);
+      lastRequest = send().catch(failure => {
+        if (live && (!failure.status || failure.status >= 500)) return send();
+        throw failure;
+      }).then(result => {
+        if (result.changed) window.dispatchEvent(new Event('cp-continue-watching-changed'));
+      }).catch(() => {});
+      return lastRequest;
+    };
+    const onPlaying = () => {
+      if (played) return;
+      played = true;
+      report('playing');
+    };
+    const onPause = () => { if (!video.ended && !video.error) report('pause'); };
+    const onSeeked = () => report('seeked');
+    const onEnded = () => { report('ended'); ended = true; };
+    const flushHistory = () => {
+      if (!flush) flush = report('close');
+      return flush;
+    };
+    playback.flushHistory = flushHistory;
+    video.addEventListener('playing', onPlaying);
+    video.addEventListener('pause', onPause);
+    video.addEventListener('seeked', onSeeked);
+    video.addEventListener('ended', onEnded);
+    window.addEventListener('pagehide', flushHistory);
+    const timer = live ? null : window.setInterval(() => {
+      if (!video.paused && !video.seeking) report('checkpoint');
+    }, 20000);
     const startPlayback = () => {
       if (playbackStarted) return;
       playbackStarted = true;
@@ -57,7 +100,13 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
       const bufferedSeconds = video.buffered.end(index) - Math.max(video.currentTime, video.buffered.start(index));
       if (force || bufferedSeconds >= 12) startPlayback();
     };
-    const onNativeMetadata = () => setState('ready');
+    const playbackFailed = message => {
+      setState('error');
+      setError(message);
+      onUnavailable?.(new Error(message));
+    };
+    const onNativeFailure = () => playbackFailed('The provider stream could not be played.');
+    const onNativeMetadata = () => startPlayback();
     function attachPlayer({ default: Hls }) {
       if (closed) return;
       if (Hls.isSupported()) {
@@ -68,7 +117,7 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
           maxBufferLength: 30,
           backBufferLength: 30,
           lowLatencyMode: false
-        } : { maxBufferLength: 60 });
+        } : { maxBufferLength: 60, startPosition: 0 });
         hls.loadSource(playback.manifest_url);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -84,7 +133,7 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           if (!playbackStarted && live) {
             tryStartLivePlayback();
-          } else if (playbackStarted) {
+          } else if (playbackStarted && live) {
             setState('ready');
             setError('');
             video.play().catch(() => {});
@@ -104,15 +153,14 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
             hls.recoverMediaError();
             return;
           }
-          setState('error');
-          setError('This provider stream stopped or uses an unsupported codec.');
+          playbackFailed('This provider stream stopped or uses an unsupported codec.');
         });
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
         video.src = playback.manifest_url;
         video.addEventListener('loadedmetadata', onNativeMetadata, { once: true });
+        video.addEventListener('error', onNativeFailure);
       } else {
-        setState('error');
-        setError('HLS playback is not supported by this browser.');
+        playbackFailed('HLS playback is not supported by this browser.');
       }
     }
     function clearModuleRetry() {
@@ -140,32 +188,26 @@ export default function IPTVPlayer({ playback, compact = false, onClose }) {
         }
       });
     }
-    prepare();
+    if (playback.manifest_url) prepare();
     return () => {
+      flushHistory();
+      video.removeEventListener('playing', onPlaying);
+      video.removeEventListener('pause', onPause);
+      video.removeEventListener('seeked', onSeeked);
+      video.removeEventListener('ended', onEnded);
+      window.removeEventListener('pagehide', flushHistory);
+      window.clearInterval(timer);
       closed = true;
       clearModuleRetry();
       window.clearTimeout(recoveryTimer);
       window.clearTimeout(startupTimer);
       video.removeEventListener('loadedmetadata', onNativeMetadata);
+      video.removeEventListener('error', onNativeFailure);
       hls?.destroy();
       video.removeAttribute('src');
       video.load();
     };
-  }, [playback]);
-
-  useEffect(() => {
-    if (!playback || playback.kind === 'live') return undefined;
-    const timer = window.setInterval(() => {
-      const video = videoRef.current;
-      if (!video || video.readyState < HTMLMediaElement.HAVE_METADATA || !Number.isFinite(video.currentTime)) return;
-      iptvApi.history(playback.provider_id, playback.historyKind || playback.kind, playback.historyId || playback.item_id, {
-        position_seconds: video.currentTime,
-        duration_seconds: Number.isFinite(video.duration) ? video.duration : 0,
-        completed: Number.isFinite(video.duration) && video.duration > 0 && video.currentTime / video.duration > 0.92
-      }).catch(() => {});
-    }, 20000);
-    return () => window.clearInterval(timer);
-  }, [playback]);
+  }, [playback, onUnavailable]);
 
   return (
     <section className={`iptv-player ${compact ? 'iptv-player-compact' : ''}`} aria-label={`Playing ${playback?.title || 'IPTV stream'}`}>

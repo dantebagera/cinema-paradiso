@@ -142,8 +142,15 @@ def validate_message(message, *, expected_type=None, session_id=None, token=None
     elif message_type == 'queue.error':
         _bounded_string(message.get('message', ''), 'queue.message', maximum=1024)
     elif message_type == 'player.preferences':
-        if not isinstance(message.get('autoplay'), bool):
+        fields = set(message) - {'type', 'protocol', 'session_id', 'sequence', 'media_generation'}
+        if not fields or fields - {'autoplay', 'clock_size', 'clock_format'}:
+            raise PlayerProtocolError('Player preferences contain no supported update or unknown fields')
+        if 'autoplay' in message and not isinstance(message['autoplay'], bool):
             raise PlayerProtocolError('autoplay must be true or false')
+        if 'clock_size' in message and message['clock_size'] not in ('small', 'medium', 'large'):
+            raise PlayerProtocolError('clock_size is not supported')
+        if 'clock_format' in message and message['clock_format'] not in ('12', '24'):
+            raise PlayerProtocolError('clock_format is not supported')
     elif message_type == "load":
         media = message.get("media")
         if not isinstance(media, dict):

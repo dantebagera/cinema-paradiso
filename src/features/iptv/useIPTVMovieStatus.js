@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { iptvApi } from '../../api/iptv.js';
+import { handoffWillRetry } from '../ai/aiClient.js';
 
 const activeStates = ['starting', 'running', 'pausing', 'cancelling', 'waiting-capacity'];
 const summaryFields = [
@@ -22,6 +23,7 @@ export default function useIPTVMovieStatus(providerId, { enabled, generation, re
   const [error, setError] = useState('');
   const [command, setCommand] = useState(null);
   const pendingCommand = useRef(null);
+  const settingsRevision = useRef(0);
   const scope = useMemo(() => ({ providerId, enabled }), [providerId, enabled]);
   const activeScope = useRef(scope);
   const control = command?.providerId === providerId ? command.action : '';
@@ -42,7 +44,7 @@ export default function useIPTVMovieStatus(providerId, { enabled, generation, re
     };
   }, [scope]);
 
-  async function requestControl(action) {
+  async function requestControl(action, value) {
     if (!providerId || !enabled || pendingCommand.current) return;
     const operation = { providerId, action };
     pendingCommand.current = operation;
@@ -52,10 +54,13 @@ export default function useIPTVMovieStatus(providerId, { enabled, generation, re
       ? { consent: !worker?.consent, diagnostic: action === 'start-diagnostic' }
       : apiAction === 'resume' && worker?.restart_confirmation_required ? { continue_after_restart: true } : {};
     try {
-      const response = await iptvApi.movieEnrichment(providerId, apiAction, payload);
+      const response = action === 'automatic-maintenance'
+        ? await iptvApi.setAutomaticMaintenance(providerId, value)
+        : await iptvApi.movieEnrichment(providerId, apiAction, payload);
       if (pendingCommand.current !== operation) return;
+      if (action === 'automatic-maintenance') settingsRevision.current++;
       publish(response?.status || response);
-      notify?.('IPTV movie metadata ' + action.replaceAll('-', ' '));
+      if (action !== 'automatic-maintenance') notify?.('IPTV movie metadata ' + action.replaceAll('-', ' '));
       setCommand(null);
     } catch (failure) {
       if (pendingCommand.current === operation) setCommand({ providerId, error: failure.message });
@@ -72,29 +77,41 @@ export default function useIPTVMovieStatus(providerId, { enabled, generation, re
     setSnapshot(current => current ? { ...current, requestKey: null } : current);
     if (!providerId || !enabled) return undefined;
     const controller = new AbortController();
+    const revision = settingsRevision.current;
     setError('');
     iptvApi.movieStatus(providerId, {}, { signal: controller.signal }).then(data => {
-      if (!controller.signal.aborted) publish(data);
+      if (!controller.signal.aborted && revision === settingsRevision.current) publish(data);
     }).catch(failure => { if (!controller.signal.aborted) setError(failure.message); });
     return () => controller.abort();
   }, [providerId, enabled, generation, refresh, publish]);
 
   const state = worker?.state;
+  const handoff = worker?.maintenance_handoff;
+  const watchingHandoff = handoff?.state === 'pending' ||
+    (handoff?.state === 'linked' && ['queued', 'running'].includes(handoff.job?.state)) ||
+    handoffWillRetry(handoff?.job?.wait_reason);
   const projection = worker?.projection?.state;
+  // Raw sync can publish its generation before movie preparation has started.
+  const waitingForCatalog = projection === 'complete' &&
+    Number(worker?.projection?.source_generation) < Number(generation);
   useEffect(() => {
-    if (!providerId || !enabled || (!control && !activeStates.includes(state) && projection !== 'running')) return undefined;
+    if (!providerId || !enabled || (!control && !activeStates.includes(state) && projection !== 'running' && !waitingForCatalog && !watchingHandoff)) return undefined;
     const controller = new AbortController();
-    const delay = control || ['pausing', 'cancelling'].includes(state) ? 250 : 1000;
+    const delay = control || ['pausing', 'cancelling'].includes(state) ? 250 :
+      (handoff?.wait_reason || handoff?.job?.wait_reason) ? 5000 : 1000;
     let timer;
     async function poll() {
       let settled = false;
       try {
+        const revision = settingsRevision.current;
         const next = await iptvApi.movieStatus(providerId, { control_only: 1 }, { signal: controller.signal });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || revision !== settingsRevision.current) return;
         setError('');
         publish(next);
         settled = (activeStates.includes(state) && !activeStates.includes(next.state)) ||
-          (projection === 'running' && next.projection?.state !== 'running');
+          (projection === 'running' && next.projection?.state !== 'running') ||
+          (waitingForCatalog && next.projection?.state === 'complete' &&
+            Number(next.projection.source_generation) >= Number(generation));
         if (settled) onSettled();
       } catch (failure) {
         if (!controller.signal.aborted) setError(failure.message);
@@ -104,7 +121,7 @@ export default function useIPTVMovieStatus(providerId, { enabled, generation, re
     }
     timer = window.setTimeout(() => poll().catch(() => {}), delay);
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [providerId, enabled, control, state, projection, publish, onSettled]);
+  }, [providerId, enabled, control, state, projection, waitingForCatalog, watchingHandoff, handoff?.wait_reason, handoff?.job?.wait_reason, generation, publish, onSettled]);
 
   return { worker, publish, error, control, controlError, requestControl,
     current: Boolean(enabled && snapshot?.requestKey === requestKey && !error) };

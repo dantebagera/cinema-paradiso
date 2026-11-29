@@ -6,7 +6,7 @@ import { announceCurationChanged, clearUserListsCache } from '../../api/curation
 import AIControlResult from '../ai-control/AIControlResult.jsx';
 import { ClassificationPreviewPanel, MatchProposalPanel } from '../iptv/IPTVProposalPanels.jsx';
 import IPTVPlayer from '../iptv/IPTVPlayer.jsx';
-import { iptvApi } from '../../api/iptv.js';
+import useIPTVPlaybackSession from '../iptv/useIPTVPlaybackSession.js';
 import DomainActionRows from './DomainActionRows.jsx';
 import useAIJob from './useAIJob.js';
 import AIJobStatus from './AIJobStatus.jsx';
@@ -19,7 +19,8 @@ export default function AIActionReview({ view, onChanged, disabled = false, ...m
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [hidden, setHidden] = useState(false);
-  const [playback, setPlayback] = useState(null);
+  const playbackSession = useIPTVPlaybackSession();
+  const { playback } = playbackSession;
   const confirmation = useRef(null);
   const preparation = useAIJob('F5', 'deferred-' + view.action.action_id);
   const preparationId = action?.payload?.preparation_job_id;
@@ -59,12 +60,13 @@ export default function AIActionReview({ view, onChanged, disabled = false, ...m
     if (confirmation.current?.fingerprint !== fingerprint) confirmation.current = { fingerprint, key: requestKey() };
     setBusy(true); setError('');
     try {
+      if (plan?.operation?.owner?.endpoint === 'iptv_playback_start') await playbackSession.stopActive();
       const next = await aiJson(`/api/ai/control/plans/${action.action_id}/confirm`, {
         revision: action.revision, selected_keys: selectedKeys, confirmation_phrase: confirmationPhrase,
         request_key: confirmation.current.key
       });
       accept(next);
-      if (next.transient_ui?.kind === 'iptv-playback') setPlayback({ ...next.transient_ui.data, ...next.transient_ui.media });
+      if (next.transient_ui?.kind === 'iptv-playback') await playbackSession.adopt({ ...next.transient_ui.media, ...next.transient_ui.data });
       clearUserListsCache(); announceCurationChanged();
       await onChanged?.(next);
     } catch (failure) { setError(failure.message); }
@@ -102,8 +104,6 @@ export default function AIActionReview({ view, onChanged, disabled = false, ...m
               onManualMatch={() => openAIReview('iptv')} />
           : <AIControlResult {...movieProps} aiControlPlan={plan} busy={busy || disabled} onExecute={confirm} readOnly={deferred}
               cardsRenderer={nonMovie ? DomainActionRows : undefined} />}
-    {playback && <IPTVPlayer playback={playback} onClose={async () => {
-      await iptvApi.stopPlayback(playback.provider_id, playback.token); setPlayback(null);
-    }} />}
+    {playback && <IPTVPlayer playback={playback} onClose={() => playbackSession.stop().catch(failure => setError(failure.message))} />}
   </div>;
 }

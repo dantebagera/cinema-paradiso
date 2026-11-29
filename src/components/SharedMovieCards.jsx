@@ -5,7 +5,7 @@ import IPTVAvailabilityBadge from './IPTVAvailabilityBadge.jsx';
 import MovieReviewsDialog from './MovieReviewsDialog.jsx';
 import {
   AlertTriangle, Bell, Bookmark, BookOpen, Check, Clapperboard, ExternalLink, Film, Loader2,
-  FileText, MonitorPlay, Pencil, Play, RefreshCcw, Search, Sparkles, Trash2, Wand2, X
+  FileText, Heart, MonitorPlay, Pencil, Play, RefreshCcw, Search, Sparkles, Trash2, Wand2, X
 } from 'lucide-react';
 import { useCallback, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -45,7 +45,7 @@ function usePendingPlay(onPlay, path) {
   return { pending, play };
 }
 
-function MoviePlayButton({ pending, onPlay }) {
+export function MoviePlayButton({ pending, onPlay }) {
   return (
     <Button variant="play"
       type="button"
@@ -58,6 +58,15 @@ function MoviePlayButton({ pending, onPlay }) {
       {pending ? 'Opening player…' : 'Play'}
     </Button>
   );
+}
+
+export function PosterFavoriteButton({ title, active, onToggle, label = 'favorites' }) {
+  const action = active ? `Remove from ${label}` : `Add to ${label}`;
+  return <Button type="button" variant="posterFavorite" size="icon"
+    aria-label={`${action}: ${title}`} title={action} aria-pressed={Boolean(active)}
+    onClick={event => { event.stopPropagation(); onToggle(); }}>
+    <Heart size={16} fill={active ? 'currentColor' : 'none'} />
+  </Button>;
 }
 
 export function MovieReviewsButton({ movie }) {
@@ -478,6 +487,7 @@ export function MovieExpandedCuration({
   onRemoveFromList,
   onEditCollection,
   onResetCollection,
+  listsLabel = 'Lists',
   emptyListText = 'Not in any user list yet.'
 }) {
   const activeCollection = collection?.id ? collection : details?.collection || {};
@@ -546,7 +556,7 @@ export function MovieExpandedCuration({
       )}
       <div className="lists-panel">
         <div className="lists-panel-header">
-          <span className="mini-label">Lists</span>
+          <span className="mini-label">{listsLabel}</span>
           {onEditLists ? <Button size="compact" type="button"  onClick={onEditLists}>Add to list</Button> : null}
         </div>
         {itemLists.length ? (

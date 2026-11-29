@@ -45,6 +45,8 @@ def safe_player_preferences(payload):
         "keyboard_shortcuts",
         "window_state",
         "autoplay",
+        "clock_size",
+        "clock_format",
     }
     return {
         key: value
@@ -384,12 +386,14 @@ class PlayerManager:
         if kind == 'player.preferences':
             if self._active is session:
                 try:
-                    self.player_config.update({'autoplay': message['autoplay']})
+                    self.player_config.update({key: message[key] for key in
+                                               ('autoplay', 'clock_size', 'clock_format')
+                                               if key in message})
                     if self.persist_config and self.persist_config() is False:
                         raise OSError('Preference save failed')
                 except (OSError, RuntimeError, ValueError):
                     self._send_to_active(session, 'queue.error',
-                                         message='Autoplay changed for this session, but its preference could not be saved.')
+                                         message='Player preferences changed for this session, but could not be saved.')
             return
         if kind == 'ready':
             session.transition_pending = False

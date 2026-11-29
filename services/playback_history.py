@@ -230,16 +230,17 @@ class PlaybackHistoryStore:
                 (str(movie_key or "").strip() or None, str(path_key)),
             ).rowcount)
 
-    def rows_for_presentation(self, limit=200):
+    def rows_for_presentation(self, minimum_ms, threshold):
         connection = self.catalog_store.connect()
         try:
             rows = connection.execute("""
                 SELECT history.*
                 FROM playback_history AS history
                 JOIN media_files AS media ON media.path_key=history.path_key
+                WHERE history.completed_at IS NULL AND history.duration_ms > 0
+                  AND history.position_ms >= ? AND history.position_ms < history.duration_ms * ?
                 ORDER BY history.last_played_at DESC, history.path_key
-                LIMIT ?
-            """, (max(1, min(int(limit), 500)),)).fetchall()
+            """, (minimum_ms, threshold)).fetchall()
             return [_row_payload(row) for row in rows]
         finally:
             connection.close()
@@ -414,31 +415,27 @@ class PlaybackHistoryService:
     def clear(self, path_key):
         return self.history_store.clear(path_key)
 
-    def continue_watching(self, limit=50):
+    def continue_watching(self, limit=50, *, reconcile_identity=True):
         config = self.player_config.storage_payload()
         if not config["resume_enabled"]:
             return []
         minimum_ms = int(config["minimum_resume_seconds"]) * 1000
         threshold = float(config["completion_threshold"])
         grouped = {}
-        for row in self.history_store.rows_for_presentation(limit=200):
+        rows = self.history_store.rows_for_presentation(minimum_ms, threshold)
+        if not rows:
+            return []
+        candidates = {item['path_key']: item for item in self.history_store.catalog_store.candidates_for_paths(
+            row['path_key'] for row in rows)}
+        for row in rows:
             duration = row["duration_ms"]
             position = row["position_ms"]
-            if (
-                row.get("completed_at") is not None
-                or duration <= 0
-                or position < minimum_ms
-                or position / duration >= threshold
-            ):
-                continue
-            candidate = self.history_store.catalog_store.owned_movie_candidate(
-                path_key=row["path_key"]
-            )
+            candidate = candidates.get(row["path_key"])
             if not candidate or not Path(str(candidate.get("path") or "")).is_file():
                 continue
             canonical = candidate.get("relational_canonical") or {}
             movie_key = str(canonical.get("movie_key") or row.get("movie_key") or "").strip()
-            if movie_key != str(row.get("movie_key") or ""):
+            if reconcile_identity and movie_key != str(row.get("movie_key") or ""):
                 self.history_store.bind_movie_key(row["path_key"], movie_key)
             movie = {
                 "tmdb_id": str(canonical.get("tmdb_id") or candidate.get("tmdb_id") or ""),
@@ -467,6 +464,8 @@ class PlaybackHistoryService:
                 "path_key": row["path_key"],
                 "movie_key": movie_key,
                 "tmdb_id": movie["tmdb_id"],
+                "trusted_tmdb_id": canonical.get("tmdb_id") or "",
+                "trusted_imdb_id": canonical.get("imdb_id") or "",
                 "imdb_id": movie["imdb_id"],
                 "title": movie["title"][:512],
                 "original_title": canonical.get("original_title", ""),
@@ -480,6 +479,6 @@ class PlaybackHistoryService:
                 "remaining_seconds": max(0, int(math.ceil((duration - position) / 1000))),
                 "last_played_at": float(row["last_played_at"]),
             }
-            if len(grouped) >= max(1, min(int(limit), 100)):
+            if limit is not None and len(grouped) >= max(1, min(int(limit), 100)):
                 break
         return list(grouped.values())

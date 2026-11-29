@@ -5,16 +5,20 @@ import Badge from '../../components/ui/Badge.jsx';
 import FormField, { Input, Select } from '../../components/ui/FormField.jsx';
 import DialogShell, { DialogActions } from '../../components/ui/DialogShell.jsx';
 import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
+import IconChoicePicker from '../../components/ui/IconChoicePicker.jsx';
 import SettingsPanel from '../../components/ui/SettingsPanel.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import WorkspaceSelectionBar from '../../components/WorkspaceSelectionBar.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
+import StreamSourceList from '../../components/StreamSourceList.jsx';
 import SearchField from '../search/SearchField.jsx';
 
 // The reference renders production owners. Sample state is local to this page.
 export default function UIReference() {
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(0);
+  const [source, setSource] = useState(null);
+  const [streamChoice, setStreamChoice] = useState(null);
   const [tab, setTab] = useState('Movies');
   const [query, setQuery] = useState('');
   const [dialog, setDialog] = useState(false);
@@ -45,6 +49,15 @@ export default function UIReference() {
       <SectionTab type="button" active aria-pressed="true">Selected choice</SectionTab>
       <SectionTab type="button" aria-pressed="false">Another choice</SectionTab>
     </SectionTabs>
+    <IconChoicePicker label="Example source picker" groupLabel="Example sources" prompt="Choose a source"
+      options={[{ id: 'catalog', name: 'Catalog' }, { id: 'archive', name: 'Film Archive' }]}
+      selectedId={source} onChoose={setSource}/>
+    <StreamSourceList onChoose={setStreamChoice} items={[
+      { id: 'play', value: 'play', title: 'Example film', detail: 'English · 93:00',
+        actionText: 'Play in CP', highlighted: streamChoice === 'play' },
+      { id: 'site', title: 'Internet Archive', detail: 'archive.org', href: 'https://archive.org/',
+        actionText: 'Open website', status: 'Playback unverified' },
+    ]} />
     <SearchField onClear={() => setQuery('')}><Search size={16} /><Input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search example" aria-label="Search example" /></SearchField>
     <FormField label="Quality"><Select aria-label="Example quality" defaultValue="any"><option value="any">Any quality</option><option value="1080">1080p</option></Select></FormField>
     <WorkspaceSelectionBar selectedCount={selected} allSelected={selected === 3} label="Select example results"

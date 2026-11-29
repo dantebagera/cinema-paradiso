@@ -37,10 +37,16 @@ function ownershipCheckQuery(movie) {
   };
 }
 
-function freshOwnershipCheck(keys, now = Date.now()) {
+function freshOwnershipCheck(keys, query, now = Date.now()) {
   for (const key of keys) {
     const cached = ownershipCheckCache.get(key);
-    if (cached && now - cached.time < OWNERSHIP_CHECK_CACHE_TTL) return cached.result;
+    if (cached && now - cached.time < OWNERSHIP_CHECK_CACHE_TTL) {
+      const canonical = cached.result?.canonical_card?.canonical_metadata;
+      const identity = canonical?.accepted ? canonical : cached.result;
+      if (['tmdb_id', 'imdb_id', 'plex_guid'].some(field => query[field]
+          && String(identity?.[field] || '').toLowerCase() !== String(query[field]).toLowerCase())) continue;
+      return cached.result;
+    }
   }
   return null;
 }
@@ -50,7 +56,7 @@ function storeOwnershipCheck(query, result, now = Date.now()) {
   for (const key of keys) ownershipCheckCache.set(key, { result, time: now });
 }
 
-export async function fetchOwnershipChecks(movies = []) {
+export async function fetchOwnershipChecks(movies = [], { fresh = false } = {}) {
   const now = Date.now();
   const results = [];
   const missing = [];
@@ -59,7 +65,7 @@ export async function fetchOwnershipChecks(movies = []) {
     const query = ownershipCheckQuery(movie);
     const keys = ownershipKeys(query);
     if (!keys.length) continue;
-    const cached = freshOwnershipCheck(keys, now);
+    const cached = fresh ? null : freshOwnershipCheck(keys, query, now);
     if (cached) {
       results.push(cached);
       continue;

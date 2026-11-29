@@ -3,8 +3,9 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import './horizontalCardRail.css';
 
-export default function HorizontalCardRail({ label, header, children, className = '', trackClassName = '', trackRole = 'group', trackLabel, visibleCount = 8, minCardWidth = 164, cardWidth, resetKey, arrowPlacement = 'header', nativeScrollbar = false }) {
-  const id = useId();
+export default function HorizontalCardRail({ label, header, children, className = '', trackClassName = '', trackRole = 'group', trackLabel, trackId, visibleCount = 8, minCardWidth = 164, cardWidth, resetKey, arrowPlacement = 'header', nativeScrollbar = false }) {
+  const generatedId = useId();
+  const id = trackId || generatedId;
   const track = useRef(null);
   const [edges, setEdges] = useState({ start: true, end: true });
 

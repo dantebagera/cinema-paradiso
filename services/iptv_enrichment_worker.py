@@ -28,12 +28,18 @@ def run_worker(movie_service, *, max_jobs=0, lease_token=""):
                 store.worker_finished("paused", token=token)
                 return "paused"
             if command == "cancel":
-                store.cancel_enrichment()
+                store.cancel_enrichment(token=token)
                 return "cancelled"
             remaining_budget = max_jobs - completed if max_jobs else MAX_CLUSTER_MEMBERS
             cluster = store.claim_next_cluster(token, limit=min(MAX_CLUSTER_MEMBERS, remaining_budget))
             if cluster is None:
-                preparation = movie_service.classify_catalog_batch(limit=PREPARATION_BATCH_SIZE)
+                preparation = movie_service.classify_catalog_batch(limit=PREPARATION_BATCH_SIZE, enrichment_token=token)
+                if preparation.get("waiting_for_projection"):
+                    if store.projection_status()["state"] == "failed":
+                        store.worker_finished("paused", "Retry provider movie preparation before continuing.", token=token)
+                        return "paused"
+                    time.sleep(MIN_SOURCE_INTERVAL_SECONDS)
+                    continue
                 staged = store.stage_enrichment_batch(PREPARATION_BATCH_SIZE)
                 cluster = store.claim_next_cluster(
                     token, limit=min(MAX_CLUSTER_MEMBERS, remaining_budget)

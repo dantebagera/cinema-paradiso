@@ -10,6 +10,8 @@ HDR_MODES = {"auto", "off", "passthrough"}
 TONE_MAPPING_MODES = {"auto", "bt.2446a", "mobius", "reinhard", "hable"}
 AUDIO_DOWNMIX_MODES = {"auto", "stereo", "5.1"}
 SUBTITLE_STORAGE_MODES = {"cache", "beside_movie"}
+CLOCK_SIZES = {"small", "medium", "large"}
+CLOCK_FORMATS = {"system", "12", "24"}
 OPENSUBTITLES_AUTHENTICATION_MODES = {"api_key_only", "account"}
 SECRET_FIELDS = {
     "opensubtitles": {"username", "api_key", "password"},
@@ -63,6 +65,8 @@ def default_player_config():
         "prefer_hearing_impaired_subtitles": False,
         "resume_enabled": True,
         "autoplay": True,
+        "clock_size": "medium",
+        "clock_format": "system",
         "minimum_resume_seconds": 30,
         "completion_threshold": 0.92,
         "auto_mark_completed_watched": True,
@@ -216,6 +220,8 @@ class PlayerConfig:
             "tone_mapping": TONE_MAPPING_MODES,
             "audio_downmix": AUDIO_DOWNMIX_MODES,
             "subtitle_storage": SUBTITLE_STORAGE_MODES,
+            "clock_size": CLOCK_SIZES,
+            "clock_format": CLOCK_FORMATS,
         }
         bool_fields = {
             "prefer_forced_subtitles",

@@ -3,11 +3,16 @@ import DialogShell, { DialogHeader } from '../../components/ui/DialogShell.jsx';
 import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import WorkspaceControls from '../../components/WorkspaceControls.jsx';
+import WorkspaceSelectionBar from '../../components/WorkspaceSelectionBar.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
 import { Select, Input } from '../../components/ui/FormField.jsx';
 import Button from '../../components/ui/Button.jsx';
 import useIPTVPlaybackSession from './useIPTVPlaybackSession.js';
 import IPTVSourceList from './IPTVSourceList.jsx';
+import StreamSourceList from '../../components/StreamSourceList.jsx';
+import useIPTVMovieCards, { IPTVMovieCardContext } from './useIPTVMovieCards.js';
+import { acceptedMovie, movieSelectionKey, movieCardIdentity } from './iptvMovieCardState.js';
+import MatchMetadataModal from './IPTVMatchMetadataModal.jsx';
 import { ClassificationPreviewPanel, MatchProposalPanel } from './IPTVProposalPanels.jsx';
 import IPTVBulkMetadataJob from './IPTVBulkMetadataJob.jsx';
 import IPTVEnrichmentPanel from './IPTVEnrichmentPanel.jsx';
@@ -16,7 +21,7 @@ import { useAIProvider } from '../ai/AIProviderContext.jsx';
 import useAIJob from '../ai/useAIJob.js';
 import AIJobStatus from '../ai/AIJobStatus.jsx';
 import AIActionReview from '../ai/AIActionReview.jsx';
-import { jobIsRunning } from '../ai/aiClient.js';
+import { bulkJobActive, jobIsRunning } from '../ai/aiClient.js';
 import { fetchJson } from '../../api/client.js';
 import { IPTVPeopleNavigationContext, mediaTitle, movieGenreLabels, IPTVMovieCard, PosterTile, FavoriteButton, ListActionButton, ProviderImage } from './IPTVCards.jsx';
 import {
@@ -58,15 +63,15 @@ import IPTVPlayer from './IPTVPlayer.jsx';
 import IPTVListsWorkspace, { IPTVListPickerModal } from './IPTVListsWorkspace.jsx';
 import {
   createIPTVMovieFilters,
-  iptvMovieIdentity,
   iptvMovieQuery,
   iptvMovieQuerySignature,
   normalizeIPTVMovieSearchQuery,
   IPTV_MOVIE_CATEGORIES,
+  IPTV_REVIEW_REASONS,
   IPTV_MOVIE_SORTS,
   IPTV_MOVIE_VIEWS
 } from './iptvMovieFilters.js';
-import { shouldAutoSyncIPTVCatalog } from './iptvSyncPolicy.js';
+import { refreshDueIPTVCatalog } from './iptvSyncPolicy.js';
 import './iptv.css';
 
 const TABS = [
@@ -82,9 +87,10 @@ const TABS = [
 const EMPTY_PAGE = { items: [], total: 0, page: 1, page_size: 30 };
 const EMPTY_MOVIE_FACETS = { playlists: [], lists: [], categories: [], genres: [], languages: [], countries: [], qualities: [] };
 const SAVED_REVIEW_LABELS = {
-  'classification-review': 'Classification review', 'needs-review': 'Needs review', unmatched: 'Unmatched',
+  'classification-review': 'Classification review', 'needs-review': 'Needs review', unmatched: 'Review list',
 };
 const EMPTY_METADATA_REVIEW = { items: [], total: 0, page: 1, page_size: 50 };
+const EMPTY_REVIEW_FILTERS = { q: '', category: '', playlist_id: '', review_reason: '' };
 
 function movieWithDisplay(movie, display) {
   if (!display) return movie;
@@ -103,6 +109,7 @@ function movieWithDisplay(movie, display) {
 }
 
 export default function IPTVWorkspace({ notify, followed = [], active = true, onOpenSettings, onOpenDiscoverPerson,
+  onPlayLocal, onTrailer, onEditPoster, onCollectionBrowse,
   reviewProvider, reviewStatus, reviewRevision, onReviewRefresh }) {
   const ai = useAIProvider();
   const [providers, setProviders] = useState([]);
@@ -112,6 +119,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   const aiMatching = useAIJob('F5', activeProviderId, { enabled: reviewActive });
   const bulkEndpoint = activeProviderId ? `/api/iptv/providers/${encodeURIComponent(activeProviderId)}/movies/ai/bulk-jobs` : '';
   const [aiFeatures, setAIFeatures] = useState([]);
+  const [featureError, setFeatureError] = useState('');
   const [activeTab, setActiveTab] = useState(reviewProvider ? 'metadata' : 'home');
   const aiBulk = useAIJob('iptv-bulk', activeProviderId, {
     latestEndpoint: bulkEndpoint && `${bulkEndpoint}/latest`,
@@ -130,13 +138,15 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   const [movieLoading, setMovieLoading] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
-    if (!reviewActive || !activeProviderId || ai.provider !== 'chatgpt') { setAIFeatures([]); return undefined; }
+    setFeatureError('');
+    setAIFeatures([]);
+    if (!reviewActive || !activeProviderId || ai.provider !== 'chatgpt') return undefined;
     let cancelled = false;
     fetchJson(`/api/ai/features?provider_id=${encodeURIComponent(activeProviderId)}`).then(data => {
       if (!cancelled) setAIFeatures(data.features || []);
-    }).catch(failure => { if (!cancelled) setError(failure.message); });
+    }).catch(failure => { if (!cancelled) setFeatureError(failure.message); });
     return () => { cancelled = true; };
-  }, [reviewActive, activeProviderId, ai.provider, ai.config?.generation]);
+  }, [reviewActive, activeProviderId, ai.provider, ai.config?.generation, aiBulk.job?.bulk?.wait_reason]);
   const [selectedId, setSelectedId] = useState('');
   const [detail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -180,28 +190,38 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }, [automaticBulkId, automaticBulkApplied, automaticCategoriesApplied, automaticBulkCompleted, refreshMovieData]);
   const firstPassStatus = useIPTVMovieStatus(activeProviderId, {
     enabled: !reviewProvider && active && Boolean(status?.configured) && ['movie', 'metadata'].includes(activeTab),
-    generation: status?.generation, refresh: `${movieRefresh}:${activeTab}`, onSettled: refreshMovieData, notify,
+    generation: status?.generation, refresh: `${movieRefresh}:${activeTab}:${status?.sync?.state || ''}`,
+    onSettled: refreshMovieData, notify,
   });
   const { worker: movieStatus, publish: publishMovieStatus, error: workerStatusError, current: movieStatusCurrent,
     control: enrichmentControl, controlError: enrichmentError, requestControl: requestEnrichment } = reviewStatus || firstPassStatus;
   const [metadataSettings, setMetadataSettings] = useState(null);
+  const linkedScanId = movieStatus?.maintenance_handoff?.job_id;
+  const lastLinkedScan = useRef(null);
+  const rediscoverScan = aiBulk.rediscover;
+  useEffect(() => {
+    if (reviewActive && linkedScanId && lastLinkedScan.current !== linkedScanId) rediscoverScan();
+    lastLinkedScan.current = reviewActive ? linkedScanId : null;
+  }, [reviewActive, linkedScanId, rediscoverScan]);
   const [readinessError, setReadinessError] = useState('');
   const [readinessRefresh, setReadinessRefresh] = useState(0);
   const [facetError, setFacetError] = useState('');
   const [facetRefresh, setFacetRefresh] = useState(0);
   const [metadataPane, setMetadataPane] = useState(null);
-  const bulkInProgress = jobIsRunning(aiBulk.job) || ['paused', 'paused_budget', 'interrupted'].includes(aiBulk.job?.state) ||
-    aiBulk.job?.bulk?.resume_after_sync ||
-    ['running', 'stopping', 'interrupted'].includes(aiBulk.job?.bulk?.apply?.state);
+  const bulkInProgress = bulkJobActive(aiBulk.job) || aiBulk.job?.bulk?.resume_after_sync;
   const metadataSurface = metadataPane || (bulkInProgress ? 'bulk' : 'catalog');
+  useEffect(() => {
+    if (reviewActive && bulkInProgress) setMetadataPane(chosen => chosen || 'bulk');
+  }, [reviewActive, bulkInProgress]);
   const [metadataReview, setMetadataReview] = useState(EMPTY_METADATA_REVIEW);
   const [metadataReviewKey, setMetadataReviewKey] = useState('');
   const [metadataReviewError, setMetadataReviewError] = useState('');
   const [metadataReviewRetry, setMetadataReviewRetry] = useState(0);
   const [metadataPage, setMetadataPage] = useState(1);
-  const [metadataFilters, setMetadataFilters] = useState({ q: '', category: '', playlist_id: '', review_reason: '' });
+  const [metadataFilters, setMetadataFilters] = useState(EMPTY_REVIEW_FILTERS);
   const [debouncedReviewQuery, setDebouncedReviewQuery] = useState('');
-  const reviewKey = JSON.stringify([activeProviderId, reviewRevision, movieStatus?.projection?.source_generation,
+  const reviewKey = JSON.stringify([activeProviderId, ai.config?.chatgpt?.active_account_id, ai.config?.generation,
+    reviewRevision, movieStatus?.projection?.source_generation, movieStatus?.projection?.state,
     metadataPage, metadataFilters, metadataReviewRetry]);
   const metadataReviewLoading = metadataReviewKey !== reviewKey;
   const [metadataSelection, setMetadataSelection] = useState(() => new Set());
@@ -226,16 +246,23 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   const [classificationPreview, setClassificationPreview] = useState(null);
   const [movieLocale, setMovieLocale] = useState('default');
   const [sourceChooser, setSourceChooser] = useState(null);
+  const visibleMovies = useMemo(() => [...catalog.items.filter(item => item.kind === 'movie'), ...(detail?.kind === 'movie' ? [detail] : [])], [catalog.items, detail]);
+  const movieCards = useIPTVMovieCards({ providerId: activeProviderId, movies: visibleMovies,
+    scope: JSON.stringify([activeProviderId, activeTab, movieFilters, page, query, categoryId, selectedId, detail?.tmdb_id, detail?.matched, movieRefresh,
+      catalog.items.filter(item => item.kind === 'movie').map(movieCardIdentity)]),
+    active: active && !reviewProvider && ['movie', 'favorites'].includes(activeTab), notify, onPlayLocal,
+    onPlaySource: (providerId, movie, source) => playItem(movie, { providerId, kind: 'movie', itemId: source.item_id, extension: source.container_extension, title: source.name || movie.name }) });
   const [matchDialog, setMatchDialog] = useState(null);
-  const [matchQuery, setMatchQuery] = useState('');
-  const [matchYear, setMatchYear] = useState('');
-  const [matchResults, setMatchResults] = useState([]);
-  const [matchBusy, setMatchBusy] = useState(false);
+  const dialogScope = JSON.stringify([activeProviderId, ai.provider, ai.config?.chatgpt?.active_account_id]);
+  useEffect(() => { setMatchDialog(null); }, [dialogScope, active]);
   const activeProviderRef = useRef('');
   const detailRequestRef = useRef(0);
+  useEffect(() => {
+    const row = catalog.items.find(item => (item.movie_key || item.item_id) === selectedId);
+    if (row?.kind === 'movie' && detail && movieCardIdentity(row) !== movieCardIdentity(detail)) loadDetail(row);
+  }, [catalog.items, selectedId, detail]);
   const movieRequestRef = useRef({ sequence: 0, signature: '', controller: null });
   const categoryIdRef = useRef('');
-  const autoSyncRequestedRef = useRef(new Set());
   const aiReviewRef = useRef(sessionStorage.getItem('cp-iptv-review-target') !== null);
   const [aiReviewTarget, setAIReviewTarget] = useState(() => {
     try { return JSON.parse(sessionStorage.getItem('cp-iptv-review-target') || 'null'); }
@@ -292,6 +319,10 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }, [reviewProvider]);
 
   useEffect(() => {
+    if (!active) {
+      aiReviewRef.current = false;
+      return undefined;
+    }
     if (reviewProvider) return undefined;
     if (!activeProviderId) {
       setStatus(null);
@@ -302,14 +333,13 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     refreshStatus()
       .then(async (data) => {
         if (cancelled || !data?.configured) return;
-        if (!aiReviewRef.current && shouldAutoSyncIPTVCatalog(data) && !autoSyncRequestedRef.current.has(activeProviderId)) {
-    autoSyncRequestedRef.current.add(activeProviderId);
-    try {
-      const result = await iptvApi.sync(activeProviderId);
-      if (!cancelled && result.status) setStatus(result.status);
-    } catch (requestError) {
-      if (!cancelled) setError(requestError.message);
-    }
+        if (!aiReviewRef.current) {
+          try {
+            const result = await refreshDueIPTVCatalog(iptvApi, data);
+            if (!cancelled && result?.status) setStatus(result.status);
+          } catch (requestError) {
+            if (!cancelled) setError(requestError.message);
+          }
         }
         if (!cancelled) {
     const result = await iptvApi.recent(activeProviderId);
@@ -319,7 +349,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       .catch((requestError) => !cancelled && setError(requestError.message))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
-  }, [activeProviderId, refreshStatus, reviewProvider]);
+  }, [active, activeProviderId, refreshStatus, reviewProvider]);
 
   useEffect(() => {
     if (reviewProvider) return undefined;
@@ -425,6 +455,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     }, { signal: controller.signal }).then(data => {
       if (controller.signal.aborted) return;
       setMetadataReview(data);
+      if (data.ready && data.page !== metadataPage) setMetadataPage(data.page);
       setMetadataReviewKey(reviewKey);
     }).catch(failure => { if (!controller.signal.aborted) setMetadataReviewError(failure.message); });
     return () => controller.abort();
@@ -516,7 +547,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }, [browsePageSize]);
 
   useEffect(() => {
-    if (!status?.configured || activeTab !== 'lists') return undefined;
+    if (!status?.configured || !['lists', 'movie', 'favorites'].includes(activeTab)) return undefined;
     let cancelled = false;
     iptvApi.lists(activeProviderId)
       .then((result) => {
@@ -641,7 +672,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     setMovieFacets(EMPTY_MOVIE_FACETS);
     setMetadataPane(null);
     setMetadataPage(1);
-    setMetadataFilters({ q: '', category: '', playlist_id: '', review_reason: '' });
+    setMetadataFilters(EMPTY_REVIEW_FILTERS);
     setMetadataReview(EMPTY_METADATA_REVIEW);
     setMetadataReviewKey('');
     setMetadataReviewError('');
@@ -652,12 +683,12 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     setClassificationPreview(null);
     setSourceChooser(null);
     setMatchDialog(null);
-    setMatchResults([]);
     setError('');
   }
 
   async function switchProvider(providerId) {
     if (!providerId || providerId === activeProviderId) return;
+    aiReviewRef.current = false;
     resetProviderState();
     setActiveProviderId(providerId);
     iptvApi.selectProvider(providerId).catch((requestError) => setError(requestError.message));
@@ -679,14 +710,17 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }
 
   async function toggleFavorite(item) {
+    const providerId = activeProviderId;
+    const filmKey = acceptedMovie(item)?.movie_key;
     const next = !item.favorite;
     try {
-      if (item.movie_key) await iptvApi.movieFavorite(activeProviderId, item.movie_key, next);
-      else await iptvApi.favorite(activeProviderId, item.kind, item.item_id, next);
+      if (item.movie_key) await iptvApi.movieFavorite(providerId, filmKey || item.movie_key, next);
+      else await iptvApi.favorite(providerId, item.kind, item.item_id, next);
+      if (activeProviderRef.current !== providerId) return;
       setCatalog((state) => {
-        const matches = (row) => item.movie_key ? row.movie_key === item.movie_key : row.kind === item.kind && row.item_id === item.item_id;
+        const matches = (row) => filmKey ? acceptedMovie(row)?.movie_key === filmKey : item.movie_key ? row.movie_key === item.movie_key : row.kind === item.kind && row.item_id === item.item_id;
         if (activeTab === 'favorites' && !next) {
-    return { ...state, items: state.items.filter((row) => !matches(row)), total: Math.max(0, Number(state.total || 0) - 1) };
+    return { ...state, items: state.items.filter((row) => !matches(row)), total: Math.max(0, Number(state.total || 0) - state.items.filter(matches).length) };
         }
         return { ...state, items: state.items.map((row) => matches(row) ? { ...row, favorite: next } : row) };
       });
@@ -695,7 +729,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       setRecent((state) => state.map((row) => row.kind === item.kind && row.item_id === item.item_id ? { ...row, favorite: next } : row));
       notify?.(next ? 'Added to IPTV favorites' : 'Removed from IPTV favorites');
     } catch (requestError) {
-      setError(requestError.message);
+      if (activeProviderRef.current === providerId) setError(requestError.message);
     }
   }
 
@@ -759,60 +793,103 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }
 
   async function openListPicker(item) {
+    const providerId = activeProviderId;
     setListPickerItem(item);
     setListPickerLists([]);
     setListPickerName('');
     setListPickerBusy(true);
     try {
-      const result = await iptvApi.lists(activeProviderId, { kind: item.kind, item_id: item.item_id });
+      const result = await iptvApi.lists(providerId, { kind: item.kind, item_id: item.item_id });
+      if (activeProviderRef.current !== providerId) return;
+      if (item.bulkMovies) { setListPickerLists(result.items || []); return; }
       if (item.movie_key) {
-        const movie = item.sources ? item : await iptvApi.movieDetail(activeProviderId, item.movie_key);
+        const movie = await iptvApi.movieDetail(providerId, item.movie_key);
+        if (activeProviderRef.current !== providerId) return;
         const included = new Set(movie.list_ids || []);
         setListPickerLists((result.items || []).map((list) => ({ ...list, included: included.has(list.list_id) })));
       } else {
         setListPickerLists(result.items || []);
       }
     } catch (requestError) {
-      setError(requestError.message);
+      if (activeProviderRef.current === providerId) setError(requestError.message);
     } finally {
-      setListPickerBusy(false);
+      if (activeProviderRef.current === providerId) setListPickerBusy(false);
     }
   }
 
   async function togglePickerList(list) {
     if (!listPickerItem) return;
+    const providerId = activeProviderId;
     setListPickerBusy(true);
     try {
+      if (listPickerItem.bulkMovies) { await addSelectionToList(list.list_id); return; }
       const included = !list.included;
-      if (listPickerItem.movie_key) await iptvApi.setMovieList(activeProviderId, listPickerItem.movie_key, list.list_id, included);
+      if (listPickerItem.movie_key) await iptvApi.setMovieList(activeProviderId, acceptedMovie(listPickerItem)?.movie_key || listPickerItem.movie_key, list.list_id, included);
       else await iptvApi.setListItem(activeProviderId, list.list_id, listPickerItem.kind, listPickerItem.item_id, included);
+      if (activeProviderRef.current !== providerId) return;
       setListPickerLists((state) => state.map((row) => row.list_id === list.list_id ? { ...row, included, item_count: Math.max(0, row.item_count + (included ? 1 : -1)) } : row));
       setListRefresh((value) => value + 1);
+      updateMovieMembership(listPickerItem, list.list_id, included);
       notify?.(included ? `Added to ${list.name}` : `Removed from ${list.name}`);
     } catch (requestError) {
-      setError(requestError.message);
+      if (activeProviderRef.current === providerId) setError(requestError.message);
     } finally {
-      setListPickerBusy(false);
+      if (activeProviderRef.current === providerId) setListPickerBusy(false);
     }
   }
 
   async function createPickerList() {
     const name = listPickerName.trim();
     if (!name || !listPickerItem) return;
+    const providerId = activeProviderId;
     setListPickerBusy(true);
     try {
       const created = await iptvApi.createList(activeProviderId, name);
-      if (listPickerItem.movie_key) await iptvApi.setMovieList(activeProviderId, listPickerItem.movie_key, created.list_id, true);
+      if (activeProviderRef.current !== providerId) return;
+      if (listPickerItem.bulkMovies) {
+        setListPickerLists(state => [...state, { ...created, included: false }]);
+        setListPickerName('');
+        await addSelectionToList(created.list_id);
+        setListRefresh(value => value + 1);
+        return;
+      }
+      if (listPickerItem.movie_key) await iptvApi.setMovieList(activeProviderId, acceptedMovie(listPickerItem)?.movie_key || listPickerItem.movie_key, created.list_id, true);
       else await iptvApi.setListItem(activeProviderId, created.list_id, listPickerItem.kind, listPickerItem.item_id, true);
+      if (activeProviderRef.current !== providerId) return;
       setListPickerLists((state) => [...state, { ...created, included: true, item_count: 1 }]);
       setListPickerName('');
       setListRefresh((value) => value + 1);
+      updateMovieMembership(listPickerItem, created.list_id, true);
       notify?.(`Created ${created.name} and added media`);
     } catch (requestError) {
-      setError(requestError.message);
+      if (activeProviderRef.current === providerId) setError(requestError.message);
     } finally {
-      setListPickerBusy(false);
+      if (activeProviderRef.current === providerId) setListPickerBusy(false);
     }
+  }
+
+  function updateMovieMembership(item, listId, included) {
+    const filmKey = acceptedMovie(item)?.movie_key;
+    const update = row => row && (filmKey ? acceptedMovie(row)?.movie_key === filmKey : item.movie_key ? row.movie_key === item.movie_key : row.kind === item.kind && row.item_id === item.item_id) ? { ...row,
+      list_ids: included ? [...new Set([...(row.list_ids || []), listId])] : (row.list_ids || []).filter(id => id !== listId) } : row;
+    setDetail(update);
+    setCatalog(state => ({ ...state, items: state.items.map(update) }));
+  }
+
+  async function addSelectionToList(listId) {
+    const providerId = activeProviderId;
+    const selected = listPickerItem.bulkMovies;
+    const results = await Promise.allSettled(selected.map(movie => movie.movie_key
+      ? iptvApi.setMovieList(providerId, acceptedMovie(movie)?.movie_key || movie.movie_key, listId, true)
+      : iptvApi.setListItem(providerId, listId, 'movie', movie.item_id, true)));
+    if (activeProviderRef.current !== providerId) return;
+    const failures = selected.filter((movie, index) => results[index].status === 'rejected');
+    results.forEach((result, index) => { if (result.status === 'fulfilled') updateMovieMembership(selected[index], listId, true); });
+    movieCards.setSelection(new Map(failures.map(movie => [movieSelectionKey(providerId, movie), movie])));
+    setListPickerItem(failures.length ? { ...listPickerItem, bulkMovies: failures, name: `${failures.length} selected movies` } : null);
+    setListRefresh(value => value + 1);
+    if (failures.length) setError(`Added ${selected.length - failures.length} movies; ${failures.length} failed. Failed movies remain selected. Retry Add selected to IPTV list.`);
+    else notify?.(`Added ${selected.length} movies to IPTV list`);
   }
 
   async function loadDetail(item) {
@@ -820,6 +897,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
     const requestedId = item.movie_key || item.item_id;
     const requestId = ++detailRequestRef.current;
     setSelectedId(requestedId);
+    setDetail(null);
     setMovieLocale('default');
     setDetailLoading(true);
     setError('');
@@ -898,15 +976,18 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       return;
     }
     setError('');
+    const providerId = options.providerId || activeProviderId;
     try {
-      await playbackSession.start(activeProviderId, {
+      await playbackSession.start(providerId, {
         kind: options.kind || item.kind,
         item_id: options.itemId || item.item_id,
         extension: options.extension || item.container_extension,
         title: options.title || item.name || item.title,
-      }, { historyKind: options.historyKind, historyId: options.historyId });
+        parent_id: options.parentId,
+      });
     } catch (requestError) {
-      setError(requestError.message);
+      if (activeProviderRef.current === providerId) setError(requestError.message);
+      if (options.providerId) throw requestError;
     }
   }
 
@@ -973,52 +1054,27 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }
 
   function openMatchMetadata(movie) {
-    const identity = iptvMovieIdentity(
-      movie.provider_title || movie.name || '',
-      movie.provider_year || movie.year || ''
-    );
-    setMatchDialog({ ...movie, initialSearch: identity });
-    setMatchQuery(identity.title);
-    setMatchYear(identity.year);
-    setMatchResults([]);
+    setMatchDialog({ movie, mode: 'search', scope: dialogScope });
   }
 
-  async function searchMatchMetadata() {
-    if (!matchDialog) return;
-    setMatchBusy(true);
-    setError('');
-    setMatchResults([]);
-    try {
-      const query = matchQuery.trim();
-      const exact = matchDialog.category === 'plays' && /^tmdb:(\d+)$/i.exec(query);
-      const result = await iptvApi.movieMatchSearch(activeProviderId, matchDialog.movie_key, {
-        q: exact || query === matchDialog.initialSearch.title ? '' : query,
-        year: matchYear.trim() === matchDialog.initialSearch.year ? '' : matchYear.trim(),
-        ...(exact ? { tmdb_id: exact[1] } : {})
-      });
-      setMatchResults((result.items || []).map(item => ({ ...item, catalog_generation: result.catalog_generation })));
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setMatchBusy(false);
-    }
+  function openReviewAction(movie) {
+    setMatchDialog({ movie, mode: movie.review_action, scope: dialogScope });
   }
 
-  async function applyMovieMatch(candidate) {
-    if (!matchDialog) return;
-    setMatchBusy(true);
-    try {
-      await iptvApi.setMovieMatch(activeProviderId, matchDialog.movie_key, candidate.tmdb_id, matchDialog.category, candidate.catalog_generation);
+  function reviewDecisionSaved(matched) {
+    setSelectedId('');
+    setDetail(null);
+    const sourceKey = matchDialog?.movie.source_key;
+    if (sourceKey) setMetadataSelection(current => {
+      if (!current.has(sourceKey)) return current;
+      const remaining = new Set(current);
+      remaining.delete(sourceKey);
+      return remaining;
+    });
+    refreshMovieData();
+    if (matched) {
       setMatchDialog(null);
-      setMatchResults([]);
-      setSelectedId('');
-      setDetail(null);
-      refreshMovieData();
       notify?.('IPTV movie metadata match saved');
-    } catch (requestError) {
-      setError(requestError.message);
-    } finally {
-      setMatchBusy(false);
     }
   }
 
@@ -1035,7 +1091,15 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   }
 
   const metadataSelectedCount = metadataAllFiltered ? metadataReview.total : metadataSelection.size;
-  const matchingReady = Boolean(aiFeatures.find(row => row.id === 'F5')?.ready);
+  const matchingFeature = aiFeatures.find(row => row.id === 'F5');
+  const matchingReady = Boolean(matchingFeature?.ready);
+  const account = ai.config?.accounts?.find(row => row.account_id === ai.config?.chatgpt?.active_account_id);
+  const matchingSetup = ai.provider !== 'chatgpt' ? 'Select ChatGPT in' : ({
+    account_disconnected: account ? 'Reconnect the selected ChatGPT account in' : 'Connect your ChatGPT account in',
+    consent_required: account?.plan_enabled ? 'Enable IPTV title sharing in' : 'Grant ChatGPT plan permission in',
+    model_required: 'Select a ChatGPT model in',
+    integration_missing: 'Configure IPTV TMDB access in',
+  })[matchingFeature?.reason];
   const standardProposalRefs = [...new Map([
     movieStatus?.latest_jobs?.match, movieStatus?.latest_jobs?.match_tmdb, lastProposalJob,
   ].filter(job => job?.job_id).map(job => [job.method, job])).values()];
@@ -1057,6 +1121,13 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       if (next.has(sourceKey)) next.delete(sourceKey); else next.add(sourceKey);
       return next;
     });
+  }
+
+  function changeReviewFilters(nextFilters) {
+    setMetadataPage(1);
+    setMetadataFilters(nextFilters);
+    setMetadataSelection(new Set());
+    setMetadataAllFiltered(false);
   }
 
   function selectMetadataPage() {
@@ -1246,42 +1317,39 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
         onToggle={togglePickerList}
         onClose={() => { if (!listPickerBusy) setListPickerItem(null); }}
       />
-      <SourceChooserModal chooser={sourceChooser} onChoose={chooseMovieSource} onClose={() => setSourceChooser(null)} />
-      <MatchMetadataModal
-        movie={matchDialog}
-        query={matchQuery}
-        year={matchYear}
-        results={matchResults}
-        busy={matchBusy}
-        onQuery={setMatchQuery}
-        onYear={setMatchYear}
-        onSearch={searchMatchMetadata}
-        onApply={applyMovieMatch}
-        onClose={() => { if (!matchBusy) setMatchDialog(null); }}
-      />
+      <SourceChooserModal chooser={movieCards.chooser || sourceChooser}
+        providerName={providers.find(provider => provider.provider_id === activeProviderId)?.name}
+        onChoose={movieCards.chooser ? movieCards.choose : chooseMovieSource}
+        onRetry={movieCards.retry}
+        onClose={() => { movieCards.closeChooser(); setSourceChooser(null); }} />
+      {active && matchDialog?.scope === dialogScope && <MatchMetadataModal
+        key={matchDialog.movie.movie_key} providerId={activeProviderId} movie={matchDialog.movie}
+        initialMode={matchDialog.mode} onSaved={reviewDecisionSaved} onRefresh={refreshMovieData}
+        onClose={() => setMatchDialog(null)} />}
   </>;
 
   if (reviewProvider) return <div className="iptv-recovery-workspace">
     {error && <div role="alert" className="iptv-error"><span>{error}</span>
       <Button type="button" onClick={() => setError('')} aria-label="Dismiss error"><X size={16} /></Button></div>}
-    <nav className="iptv-metadata-subtabs" aria-label="Recovery sections">
-      <button type="button" className={metadataSurface === 'catalog' ? 'is-active' : ''}
-        aria-pressed={metadataSurface === 'catalog'} onClick={() => setMetadataPane('catalog')}>Unmatched</button>
-      <button type="button" className={metadataSurface === 'bulk' ? 'is-active' : ''}
-        aria-pressed={metadataSurface === 'bulk'} onClick={() => setMetadataPane('bulk')}>ChatGPT matching</button>
-    </nav>
+    <SectionTabs as="nav" variant="inline" aria-label="IPTV Maintenance sections">
+      <SectionTab type="button" active={metadataSurface === 'catalog'}
+        aria-pressed={metadataSurface === 'catalog'} onClick={() => setMetadataPane('catalog')}>Review list</SectionTab>
+      <SectionTab type="button" active={metadataSurface === 'bulk'}
+        aria-pressed={metadataSurface === 'bulk'} onClick={() => setMetadataPane('bulk')}>Scan results</SectionTab>
+    </SectionTabs>
     {tmdbReadiness}
     {metadataSurface === 'catalog' && ai.provider === 'ollama' && metadataSettings && !metadataSettings.ollama_enabled &&
       <a href="/settings#settings-iptv" onClick={event => { if (onOpenSettings) { event.preventDefault(); onOpenSettings(); } }}>
         Set up IPTV Ollama in Settings
       </a>}
     {metadataSurface === 'bulk' && <>
-      {!matchingReady && <p className="settings-empty-note">To start a scan, select ChatGPT and enable IPTV title sharing in <a href="/settings">AI Settings</a>.</p>}
+      {!matchingReady && <p className="settings-empty-note">{matchingSetup ? <>{matchingSetup} <a href={matchingFeature?.reason === 'integration_missing' ? '/settings#settings-iptv' : '/settings'}>{matchingFeature?.reason === 'integration_missing' ? 'IPTV Settings' : 'AI Settings'}</a>.</> :
+        featureError || (matchingFeature?.reason ? 'Matching is unavailable: ' + matchingFeature.reason.replaceAll('_', ' ') : 'Checking matching availability…')}</p>}
       <IPTVBulkMetadataJob key={`${activeProviderId}:${ai.config?.chatgpt?.active_account_id}`}
         operation={aiBulk} endpoint={bulkEndpoint}
         providerName={reviewProvider.name}
         canStart={movieStatusCurrent && movieStatus?.projection?.state === 'complete' &&
-          !metadataReviewLoading && !metadataReviewError && !proposalBusy && metadataSelectedCount > 0 &&
+          !metadataReviewLoading && !metadataReviewError && metadataReview.ready && !proposalBusy && metadataSelectedCount > 0 &&
           ai.provider === 'chatgpt' && matchingReady && Boolean(metadataSettings?.tmdb_configured)}
         projection={movieStatus?.projection} preparationCurrent={movieStatusCurrent} preparationError={workerStatusError}
         resumeReady={movieStatusCurrent && movieStatus?.projection?.state === 'complete' && matchingReady &&
@@ -1290,8 +1358,9 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
         selectionLoading={metadataReviewLoading} selectionError={metadataReviewError}
         onRetryReadiness={refreshMovieData} onRetrySelection={() => setMetadataReviewRetry(value => value + 1)}
         selectedCount={metadataSelectedCount} onStart={startBulkMetadata} onManualMatch={openMatchMetadata}
-        selectedQueue="Unmatched"
-        savedQueue={SAVED_REVIEW_LABELS[aiBulk.job?.bulk?.selection_scope?.filters?.review_view]}
+        selectedQueue="Review list"
+        playlists={movieFacets.playlists}
+        savedQueueLabel={(view, scope) => view === 'unmatched' && scope !== 'leftovers' ? 'Unmatched' : SAVED_REVIEW_LABELS[view]}
         onApplied={refreshMovieData} />
     </>}
     {metadataSurface === 'catalog' && <>
@@ -1299,7 +1368,9 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
         loading={metadataReviewLoading} error={metadataReviewError} filters={metadataFilters} facets={movieFacets}
         facetError={facetError} onRetryFacets={() => setFacetRefresh(value => value + 1)}
         onRetry={() => setMetadataReviewRetry(value => value + 1)}
-        onFilter={(name, value) => { setMetadataFilters(current => ({ ...current, [name]: value })); setMetadataPage(1); setMetadataSelection(new Set()); setMetadataAllFiltered(false); }}
+        onFilter={(name, value) => changeReviewFilters({ ...metadataFilters, [name]: value })}
+        onClearFilters={() => changeReviewFilters(EMPTY_REVIEW_FILTERS)} onPageChange={setMetadataPage}
+        onReviewAction={openReviewAction}
         onSelect={toggleMetadataSelection} onSelectPage={selectMetadataPage}
         onSelectAllFiltered={() => { setMetadataSelection(new Set()); setMetadataAllFiltered(true); }}
         onClearSelection={() => { setMetadataSelection(new Set()); setMetadataAllFiltered(false); }}
@@ -1315,8 +1386,6 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
         selectedId={selectedId} detail={detail} detailLoading={detailLoading} locale={movieLocale}
         onToggle={openDetail} onPlay={playItem} onFavorite={toggleFavorite} onAddToList={openListPicker}
         onMatch={openMatchMetadata} onRemoveMatch={removeMovieMatch} onLocale={switchMovieLocale} />
-      {!metadataReviewLoading && <Pagination page={metadataReview.page} totalPages={Math.max(1, Math.ceil(metadataReview.total / metadataReview.page_size))}
-        onPageChange={setMetadataPage} ariaLabel="IPTV metadata pagination" previousAriaLabel="Previous IPTV page" nextAriaLabel="Next IPTV page" />}
       {classificationPreview && <ClassificationPreviewPanel preview={classificationPreview}
         busy={proposalBusy} onApply={applyBulkClassification} onCancel={() => setClassificationPreview(null)} />}
       {proposalJob && <MatchProposalPanel job={proposalJob} busy={proposalBusy} onApply={applyBulkMatchJob}
@@ -1346,6 +1415,8 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
   if (loading && !status) return <div className="iptv-loading"><Loader2 className="spin" size={22} /> Loading IPTV...</div>;
 
   return (
+    <IPTVMovieCardContext.Provider value={{ ...movieCards, providerLists: lists, onTrailer, onEditPoster, onCollectionBrowse,
+      onListBrowse: list => { setSelectedListId(list.id); setActiveTab('lists'); } }}>
     <IPTVPeopleNavigationContext.Provider value={{ onBrowse: browseIPTVPerson, onDiscover: onOpenDiscoverPerson }}>
     <section className="iptv-workspace" ref={peopleWorkspaceRef}>
       <SectionTabs as="nav"  aria-label="IPTV sections">
@@ -1418,6 +1489,11 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
             />
           )}
           {activeTab === 'movie' && <Pagination {...browsePagination} ariaLabel="IPTV pagination above results" />}
+          {['movie', 'favorites'].includes(activeTab) && <WorkspaceSelectionBar noun="movies" selectedCount={movieCards.selection.size} onClear={() => movieCards.setSelection(new Map())}>
+            <Button type="button" size="compact" onClick={() => openListPicker({ kind: 'movie', name: `${movieCards.selection.size} selected movies`, bulkMovies: [...movieCards.selection.values()] })}>
+              <ListPlus size={15} /> Add selected to IPTV list
+            </Button>
+          </WorkspaceSelectionBar>}
           {activeTab === 'favorites' ? (
             <FavoritesView
               providerId={activeProviderId}
@@ -1432,6 +1508,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
               onPlay={playItem}
               onFavorite={toggleFavorite}
               onAddToList={openListPicker}
+              onMatch={openMatchMetadata} onRemoveMatch={removeMovieMatch} locale={movieLocale} onLocale={switchMovieLocale}
               onOpenChannel={(channel) => { selectTab('live'); selectChannel(channel); }}
               loading={loading}
               gridRef={activeCardGridRef}
@@ -1528,6 +1605,7 @@ export default function IPTVWorkspace({ notify, followed = [], active = true, on
       {overlays}
     </section>
     </IPTVPeopleNavigationContext.Provider>
+    </IPTVMovieCardContext.Provider>
   );
 }
 
@@ -1643,8 +1721,7 @@ function metadataReviewMovie(item) {
     source_count: 1,
     matched: Boolean(item.tmdb_id),
     metadata_status: item.state,
-    unmatched_reason: item.state === 'ambiguous' ? 'Uncertain match' :
-      item.state === 'unprocessed' ? 'Category unknown' : 'No verified match'
+    unmatched_reason: IPTV_REVIEW_REASONS.find(([id]) => id === item.review_group)?.[1]
   };
 }
 
@@ -1653,36 +1730,44 @@ function MetadataReviewWorkspace({ providerId, review, loading, error, filters, 
   selectedId, detail, detailLoading, locale, onFilter, onRetry, onRetryFacets, onRetryWorkerStatus,
   onSelect, onSelectPage, onSelectAllFiltered, onClearSelection, onUseSelection, onClassify, onMatchSelected,
   onToggle, onPlay, onFavorite, onAddToList, onMatch, onRemoveMatch, onLocale, standardProposalRefs,
-  onReopenMatchJob, chatgptSelected, aiClassificationAvailable, onAIClassify }) {
+  onReopenMatchJob, chatgptSelected, aiClassificationAvailable, onAIClassify, onReviewAction,
+  onPageChange, onClearFilters }) {
   const selectedCount = allFiltered ? Number(review.total || 0) : selection.size;
   const selectionLimit = Number(review.selection_limit || 5000);
   const overLimit = selectedCount > selectionLimit;
-  const canSelect = selectedCount > 0 && !busy && !loading;
+  const ready = !error && !loading && review.ready === true;
+  const filtered = Object.values(filters).some(Boolean);
+  const reasonLabel = IPTV_REVIEW_REASONS.find(([id]) => id === filters.review_reason)?.[1];
+  const queueLabel = `${formatCount(review.queue_total)} ${review.queue_total === 1 ? 'listing' : 'listings'}`;
+  const canSelect = selectedCount > 0 && !busy && ready;
   const canAct = canSelect && !overLimit;
   return (
-    <section className="iptv-review-workspace" aria-label="Unmatched listings">
-      <div className="iptv-review-filters">
-        <SearchField className="iptv-search"><Search size={16} /><Input value={filters.q} onChange={(event) => onFilter('q', event.target.value)} placeholder="Search unmatched listings..." dir="auto" /></SearchField>
+    <section className="iptv-review-workspace" aria-label="Listings to review">
+      {ready && <h3 className="iptv-review-count"><Button type="button" onClick={onClearFilters}
+        title="Open the full review list">{filtered
+          ? [`${formatCount(review.total)} of ${queueLabel}`, reasonLabel].filter(Boolean).join(' · ')
+          : `${queueLabel} to review`}</Button></h3>}
+      <SearchField className="iptv-search"><Search size={16} /><Input value={filters.q} onChange={(event) => onFilter('q', event.target.value)} placeholder="Search review list..." dir="auto" /></SearchField>
+      <WorkspaceControls label="Filters" loadedCount={null}
+        actions={filtered && <Button type="button" size="compact" onClick={onClearFilters}>Clear filters</Button>}
+        filters={<div className="iptv-review-filter-fields">
         <Select aria-label="Filter listings by reason" value={filters.review_reason} onChange={(event) => onFilter('review_reason', event.target.value)}>
-          <option value="">All reasons</option><option value="unmatched">No verified match</option>
-          <option value="review">Needs review</option><option value="category_unknown">Category unknown</option>
+          <option value="">All reasons</option>
+          {IPTV_REVIEW_REASONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </Select>
         <Select aria-label="Filter by category" value={filters.category} onChange={(event) => onFilter('category', event.target.value)}><option value="">All categories</option>{IPTV_MOVIE_CATEGORIES.map(([id, label]) => <option value={id} key={id}>{label}</option>)}</Select>
         <Select aria-label="Review provider playlist" value={filters.playlist_id} onChange={(event) => onFilter('playlist_id', event.target.value)}><option value="">All provider playlists</option>{facets.playlists.map((playlist) => <option value={playlist.id} key={playlist.id}>{playlist.name}</option>)}</Select>
-      </div>
+      </div>} />
       {facetError && <p role="alert">Playlists could not load. <Button type="button"
         onClick={onRetryFacets}>Retry playlists</Button></p>}
       {workerStatusError && <p role="alert">Provider worker status could not load. <Button type="button"
         onClick={onRetryWorkerStatus}>Retry worker status</Button></p>}
-      {!loading && <p role="status">Unmatched · {formatCount(review.total)} {review.total === 1 ? 'listing' : 'listings'}</p>}
-      <div className="iptv-selection-toolbar">
-        <strong>{allFiltered && loading ? 'Checking filtered selection…' : allFiltered ?
-          `${formatCount(review.total)} filtered sources selected` : `${formatCount(selection.size)} selected`}</strong>
-        <Button type="button"  disabled={!review.items?.length || busy || loading} onClick={onSelectPage}><CheckSquare size={15} /> Add current page</Button>
-        <Button type="button"  disabled={!review.total || busy || loading} onClick={onSelectAllFiltered}>Select all filtered</Button>
-        <Button type="button"  disabled={!selectedCount || busy || loading} onClick={onClearSelection}>Clear selection</Button>
+      <WorkspaceSelectionBar noun="listings" selectedCount={ready ? selectedCount : 0} showZeroCount showActionsWhenEmpty
+        onSelectAll={onSelectAllFiltered} selectAllLabel="Select all filtered" selectAllDisabled={!ready || !review.total || busy}
+        onClear={onClearSelection} clearDisabled={!selectedCount || busy || !ready}>
+        <Button type="button" size="compact" disabled={!ready || !review.items.length || busy} onClick={onSelectPage}><CheckSquare size={15} /> Add current page</Button>
         <Button variant="primary" type="button"  disabled={!canSelect} onClick={onUseSelection}>Match with ChatGPT</Button>
-      </div>
+      </WorkspaceSelectionBar>
       <details className="iptv-rebuild-controls">
         <summary>Actions</summary>
         {overLimit && !loading && <p role="alert" className="library-status library-status-error"><CircleAlert size={16} /> Standard actions accept up to {formatCount(selectionLimit)} sources per job. Add the current page or narrow the filters for those actions.</p>}
@@ -1699,14 +1784,20 @@ function MetadataReviewWorkspace({ providerId, review, loading, error, filters, 
         </div>
         {chatgptSelected && <p className="settings-empty-note">ChatGPT is selected for AI assistance. <a href="/settings">AI Settings</a></p>}
       </details>
-      {error ? <div role="alert" className="iptv-error"><span>Unmatched listings could not load. {error}</span>
-        <Button type="button"  onClick={onRetry}>Retry review</Button></div> :
-        loading ? <WorkspaceEmptyState size="compact" role="status" className="iptv-grid-empty"><Loader2 className="spin" size={28} /><strong>Loading unmatched listings</strong></WorkspaceEmptyState> : null}
-      {!loading && !review.items?.length && <WorkspaceEmptyState size="compact" ><Database size={28} /><span>No unmatched listings match these filters.</span></WorkspaceEmptyState>}
-      {!loading && review.items?.length ? <div className="discover-grid iptv-movie-grid iptv-review-card-grid">{review.items.map((item) => {
+      {error ? <WorkspaceEmptyState size="compact" role="alert" title="Review list could not load" description={error}
+        actions={<Button type="button" onClick={onRetry}>Retry review</Button>} /> :
+        loading ? <WorkspaceEmptyState size="compact" role="status" title="Loading review list" /> :
+        !ready ? <WorkspaceEmptyState size="compact" role="status" title={review.projection?.state === 'running' ? 'Preparing provider movies' : 'Provider review is unavailable'}
+          description={review.projection?.error} actions={<Button type="button" onClick={onRetry}>Retry review</Button>} /> : null}
+      {ready && !review.items.length && <WorkspaceEmptyState size="compact" icon={Database}
+        title={filtered ? 'No listings match these filters' : 'Nothing to review'} />}
+      {ready && review.items.length > 0 && <div className="discover-grid iptv-movie-grid iptv-review-card-grid">{review.items.map((item) => {
         const movie = metadataReviewMovie(item);
-        return <IPTVMovieCard key={item.source_key} providerId={providerId} movie={movie} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} onMatch={onMatch} onRemoveMatch={onRemoveMatch} locale={locale} onLocale={onLocale} selectable checked={allFiltered || selection.has(item.source_key)} onSelect={() => onSelect(item.source_key)} />;
-      })}</div> : null}
+        return <IPTVMovieCard key={item.source_key} providerId={providerId} movie={movie} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} onMatch={onMatch} onRemoveMatch={onRemoveMatch} locale={locale} onLocale={onLocale}
+          onReviewAction={onReviewAction} reviewBusy={busy} selectable checked={allFiltered || selection.has(item.source_key)} onSelect={() => onSelect(item.source_key)} />;
+      })}</div>}
+      {ready && <Pagination page={review.page} totalPages={Math.max(1, Math.ceil(review.total / review.page_size))}
+        onPageChange={onPageChange} ariaLabel="IPTV metadata pagination" previousAriaLabel="Previous IPTV page" nextAriaLabel="Next IPTV page" />}
     </section>
   );
 }
@@ -1742,7 +1833,7 @@ function LiveView({ providerId, categories, categoryId, onCategory, catalog, sel
 function MovieView({ personContext, providerName, providerId, catalog, followed = [], selectedId, detail, detailLoading, onToggle, onPlay, onFavorite, onAddToList, onMatch, onRemoveMatch, projection, locale, onLocale, onRetryProjection, loading, gridRef }) {
   return (
     <div ref={gridRef} className="discover-grid iptv-movie-grid">
-      {!loading ? catalog.items.map((movie) => <IPTVMovieCard key={movie.movie_key} providerId={providerId} movie={movie} followed={followed} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} onMatch={onMatch} onRemoveMatch={onRemoveMatch} locale={locale} onLocale={onLocale} />) : null}
+      {!loading ? catalog.items.map((movie) => <IPTVMovieCard key={movie.movie_key || movie.item_id} providerId={providerId} movie={movie} followed={followed} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} onMatch={onMatch} onRemoveMatch={onRemoveMatch} locale={locale} onLocale={onLocale} />) : null}
       {loading ? <WorkspaceEmptyState size="compact" className="iptv-grid-empty"><Loader2 className="spin" size={30} /><strong>Searching provider movies</strong><span>{catalog.query ? `Filtering for “${catalog.query}”` : 'Loading this provider-scoped view.'}</span></WorkspaceEmptyState> : null}
       {!loading && !catalog.items.length && catalog.failed ? <WorkspaceEmptyState size="compact" className="iptv-grid-empty"><CircleAlert size={30} /><strong>Movies could not be loaded</strong><span>The previous grid was cleared because it does not represent the current search and filters.</span></WorkspaceEmptyState> : null}
       {!loading && !catalog.failed && !catalog.items.length && projection?.state === 'running' ? <WorkspaceEmptyState size="compact" className="iptv-grid-empty"><Loader2 className="spin" size={30} /><strong>Preparing provider movies</strong><span>{formatCount(projection.processed || 0)} of {formatCount(projection.total || 0)} sources projected. Browseable cards will appear in committed batches.</span></WorkspaceEmptyState> : null}
@@ -1768,7 +1859,7 @@ function SeriesView({ providerId, catalog, detail, detailLoading, selectedId, se
                 <div><p className="screen-kicker">Series details</p><h2 dir="auto">{detail.name}</h2><div className="iptv-series-meta">{detail.year ? <span>{String(detail.year).slice(0, 4)}</span> : null}{detail.rating ? <span><Star size={14} fill="currentColor" /> {detail.rating}</span> : null}{detail.genre ? <span dir="auto">{detail.genre}</span> : null}</div><p dir="auto">{detail.plot || 'No plot supplied by the provider.'}</p><div className="iptv-card-actions"><Button type="button"  onClick={() => onFavorite(detail)}><Heart size={15} fill={detail.favorite ? 'currentColor' : 'none'} /> {detail.favorite ? 'Favorited' : 'Favorite'}</Button><Button type="button"  onClick={() => onAddToList(detail)}><ListPlus size={15} /> Add to list</Button></div></div>
               </div>
               <div className="iptv-season-toolbar"><strong>Episodes</strong><div className="iptv-segmented">{seasonNumbers.map((season) => <button type="button" key={season} className={selectedSeason === season ? 'is-active' : ''} onClick={() => onSeason(season)}>Season {season}</button>)}</div></div>
-              <div className="iptv-episode-list">{(detail.episodes || []).filter((episode) => episode.season === selectedSeason).map((episode) => <Button type="button" key={episode.id} onClick={() => onPlay(detail, { kind: 'episode', itemId: episode.id, extension: episode.container_extension, title: `${detail.name} · S${episode.season} E${episode.episode} · ${episode.title}`, historyKind: 'series', historyId: detail.item_id })}><span>{episode.episode}</span><div><strong dir="auto">{episode.title}</strong><small dir="auto">{episode.plot || episode.duration || 'Play episode'}</small></div><Play size={18} /></Button>)}</div>
+              <div className="iptv-episode-list">{(detail.episodes || []).filter((episode) => episode.season === selectedSeason).map((episode) => <Button type="button" key={episode.id} onClick={() => onPlay(detail, { kind: 'episode', itemId: episode.id, extension: episode.container_extension, title: `${detail.name} · S${episode.season} E${episode.episode} · ${episode.title}`, parentId: detail.item_id })}><span>{episode.episode}</span><div><strong dir="auto">{episode.title}</strong><small dir="auto">{episode.plot || episode.duration || 'Play episode'}</small></div><Play size={18} /></Button>)}</div>
             </>
           )}
         </section>
@@ -1778,50 +1869,41 @@ function SeriesView({ providerId, catalog, detail, detailLoading, selectedId, se
   );
 }
 
-function SourceChooserModal({ chooser, onChoose, onClose }) {
+function SourceChooserModal({ chooser, providerName, onChoose, onRetry, onClose }) {
+  const dialogRef = useRef(null);
+  useEffect(() => {
+    if (!chooser) return;
+    const previous = document.activeElement;
+    dialogRef.current?.querySelector('button')?.focus();
+    return () => previous?.focus?.({ preventScroll: true });
+  }, [Boolean(chooser)]);
   if (!chooser) return null;
   return (
     <div className="iptv-modal-backdrop" role="presentation" onClick={onClose}>
-      <DialogShell size="source" className="iptv-source-dialog" role="dialog" aria-modal="true" aria-label="Choose provider source" onClick={(event) => event.stopPropagation()}>
-        <DialogHeader as="header"><div><p className="screen-kicker">Provider-local sources</p><h2 dir="auto">{chooser.movie.name || chooser.movie.title}</h2></div><Button type="button" onClick={onClose} aria-label="Close source chooser"><X size={18} /></Button></DialogHeader>
-        <IPTVSourceList sources={chooser.sources} onChoose={onChoose} />
+      <DialogShell ref={dialogRef} size="source" className="iptv-source-dialog" role="dialog" aria-modal="true" aria-label={chooser.choices ? 'Choose movie source' : 'Choose provider source'} onClick={(event) => event.stopPropagation()}
+        onKeyDown={event => { if (event.key === 'Escape') onClose(); if (event.key === 'Tab') {
+          const buttons = [...dialogRef.current.querySelectorAll('button:not(:disabled)')];
+          if (event.shiftKey && document.activeElement === buttons[0]) { event.preventDefault(); buttons.at(-1)?.focus(); }
+          else if (!event.shiftKey && document.activeElement === buttons.at(-1)) { event.preventDefault(); buttons[0]?.focus(); }
+        } }}>
+        <DialogHeader as="header"><div><p className="screen-kicker">{chooser.choices ? 'Movie sources' : 'Provider-local sources'}</p><h2 dir="auto">{chooser.movie.name || chooser.movie.title}</h2></div><Button type="button" onClick={onClose} aria-label="Close source chooser"><X size={18} /></Button></DialogHeader>
+        {chooser.choices ? <>
+          {chooser.loading && <WorkspaceEmptyState size="compact" loading title="Checking playable sources…" />}
+          {chooser.errors?.map(error => <WorkspaceEmptyState key={error} size="compact" title={error} actions={<Button type="button" onClick={onRetry}>Retry source lookup</Button>} />)}
+          {!chooser.loading && !chooser.errors.length && !chooser.choices.length && <WorkspaceEmptyState size="compact" title="No playable sources available" />}
+          <StreamSourceList disabled={chooser.loading || chooser.launching} onChoose={onChoose} items={chooser.choices.map(choice => ({ id: choice.id, value: choice,
+            title: choice.type === 'library' ? 'Library' : `${providerName || 'IPTV'} · ${choice.source.playlist_name || choice.source.name || choice.source.item_id}`,
+            detail: choice.type === 'library' ? [choice.owned.resolution, choice.owned.size_human].filter(Boolean).join(' · ') || 'Owned movie'
+              : [choice.source.name, choice.source.quality_claim, choice.source.container_extension].filter(Boolean).join(' · '),
+          }))} />
+        </> : <IPTVSourceList sources={chooser.sources} onChoose={onChoose} />}
       </DialogShell>
     </div>
   );
 }
 
-function MatchMetadataModal({ movie, query, year, results, busy, onQuery, onYear, onSearch, onApply, onClose }) {
-  if (!movie) return null;
-  const orderedResults = [...results].sort((left, right) => {
-    const rank = { validated: 0, plausible: 1, 'low-relevance': 2 };
-    return (rank[left.result_class] ?? 1) - (rank[right.result_class] ?? 1) || Number(right.score || 0) - Number(left.score || 0);
-  });
-  return (
-    <div className="iptv-modal-backdrop" role="presentation" onClick={onClose}>
-      <DialogShell size="wide" className="iptv-match-dialog" role="dialog" aria-modal="true" aria-label="Match IPTV movie metadata" onClick={(event) => event.stopPropagation()}>
-        <DialogHeader as="header"><div><p className="screen-kicker">Provider-local metadata</p><h2>Match metadata</h2><span dir="auto">{movie.provider_title || movie.name}</span></div><Button type="button" onClick={onClose} aria-label="Close metadata matching"><X size={18} /></Button></DialogHeader>
-        <div className="iptv-match-search">
-          <label><span>Title</span><Input value={query} onChange={(event) => onQuery(event.target.value)} dir="auto" /></label>
-          <label><span>Year</span><Input type="number" value={year} onChange={(event) => onYear(event.target.value)} /></label>
-          <Button variant="primary" type="button"  disabled={busy || !query.trim()} onClick={onSearch}>{busy ? <Loader2 className="spin" size={15} /> : <Search size={15} />} Search TMDB</Button>
-        </div>
-        <p className="iptv-match-warning">{movie.category === 'plays' ? 'This source stays in Plays. To look up a known record, enter its ID as tmdb:781869 in the title field.' : 'A selection is locked to this provider until you correct or remove it.'}</p>
-        <div className="iptv-match-results">
-          {orderedResults.map((candidate) => (
-            <article key={candidate.tmdb_id} className={`is-${candidate.result_class || 'plausible'}`}>
-              <div className="iptv-match-poster">{candidate.poster_url ? <img src={candidate.poster_url} alt="" /> : <Film size={24} />}</div>
-              <div><strong dir="auto">{candidate.title}</strong><span>{candidate.year || 'Year unknown'} · TMDB {candidate.tmdb_id}</span><p dir="auto">{candidate.plot || 'No plot supplied by TMDB.'}</p></div>
-              <Button type="button"  disabled={busy} onClick={() => onApply(candidate)}>{candidate.result_class === 'low-relevance' ? 'Review and use' : 'Use this match'}</Button>
-            </article>
-          ))}
-          {!busy && !results.length ? <div className="iptv-match-empty"><WandSparkles size={22} /><span>Search for the correct TMDB movie. Nothing is matched automatically from this dialog.</span></div> : null}
-        </div>
-      </DialogShell>
-    </div>
-  );
-}
 
-function FavoritesView({ providerId, catalog, followed = [], selectedId, detail, detailLoading, selectedSeason, onSeason, onToggle, onPlay, onFavorite, onAddToList, onOpenChannel, loading, gridRef }) {
+function FavoritesView({ providerId, catalog, followed = [], selectedId, detail, detailLoading, selectedSeason, onSeason, onToggle, onPlay, onFavorite, onAddToList, onMatch, onRemoveMatch, locale, onLocale, onOpenChannel, loading, gridRef }) {
   const channels = catalog.items.filter((item) => item.kind === 'live');
   const movies = catalog.items.filter((item) => item.kind === 'movie');
   const series = catalog.items.filter((item) => item.kind === 'series');
@@ -1850,7 +1932,7 @@ function FavoritesView({ providerId, catalog, followed = [], selectedId, detail,
       {movies.length ? (
         <section className="iptv-favorite-section">
           <header><Film size={18} /><h2>Movies</h2><span>{formatCount(movies.length)}</span></header>
-          <MovieView providerId={providerId} catalog={{ ...catalog, items: movies }} followed={followed} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} gridRef={gridRef} />
+          <MovieView providerId={providerId} catalog={{ ...catalog, items: movies }} followed={followed} selectedId={selectedId} detail={detail} detailLoading={detailLoading} onToggle={onToggle} onPlay={onPlay} onFavorite={onFavorite} onAddToList={onAddToList} onMatch={onMatch} onRemoveMatch={onRemoveMatch} locale={locale} onLocale={onLocale} gridRef={gridRef} />
         </section>
       ) : null}
       {series.length ? (

@@ -72,8 +72,8 @@
 .home-trailer-source-filters button { min-height: 30px; border: 1px solid var(--border-strong); border-radius: 999px; background: #08090b; color: var(--text-muted); cursor: pointer; padding: 5px 11px; font-size: 11.2px; font-weight: 800; }
 .home-trailer-source-filters button:is(:hover, :focus-visible, [aria-pressed="true"]) { border-color: #d4af3788; color: var(--projector-gold); }
 .home-grid .home-trailer-grid { grid-auto-columns: calc((100% - 48px) / 5); gap: 12px; padding: 0; scroll-padding: 0; }
-.home-video-card { display: grid; overflow: hidden; min-width: 0; align-content: start; gap: 9px; padding: 7px; border: 1px solid transparent; border-radius: 8px; background: transparent; transition: border-color 160ms var(--ease-out), background 160ms var(--ease-out), transform 160ms var(--ease-out); }
-.home-video-card:is(:hover, :focus-within) { border-color: #d4af3770; background: #d4af370d; transform: translateY(-2px); }
+.home-video-card { display: grid; overflow: hidden; min-width: 0; align-content: start; gap: 9px; padding: 7px; border: 1px solid transparent; border-radius: 8px; background: transparent; transition: border-color 160ms var(--ease-out), background 160ms var(--ease-out); }
+.home-video-card:is(:hover, :focus-within) { border-color: #d4af3770; background: #d4af370d; }
 .home-video-thumbnail { position: relative; display: block; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: #050506; box-shadow: var(--shadow-card); cursor: pointer; }
 .home-video-thumbnail img { width: 100%; height: 100%; object-fit: cover; }
 .home-video-play { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); display: grid; place-items: center; width: 52px; height: 52px; border: 1px solid #ffffff88; border-radius: 50%; background: #050506b8; color: #ff3535; opacity: .88; transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out); }

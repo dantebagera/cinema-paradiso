@@ -6,7 +6,7 @@ import { fetchJson } from '../api/client.js';
 import { loadTorrentHandlingConfig } from '../api/qbittorrent.js';
 import { cx, torrentPrimaryAction } from '../utils/appUtils.js';
 
-export default function TorrentActions({ variant, movieTitle, movieYear, tmdbId = '', imdbId = '', upgrade = false, notify, primary = false }) {
+export default function TorrentActions({ variant, movieTitle, movieYear, tmdbId = '', imdbId = '', upgrade = false, notify, primary = false, onSubmitted }) {
   const action = torrentPrimaryAction(variant);
   const magnetUrl = String(variant?.magnet_url || '').trim().toLowerCase().startsWith('magnet:')
     ? String(variant.magnet_url).trim()
@@ -62,9 +62,10 @@ export default function TorrentActions({ variant, movieTitle, movieYear, tmdbId 
             ? 'is already validating'
             : 'already added';
         notify(`${variant.title || movieTitle} ${status}`);
-        return;
+      } else {
+        notify(`${variant.title || movieTitle} ${job.state === 'validating' ? 'is validating before download' : 'download added'}`);
       }
-      notify(`${variant.title || movieTitle} ${job.state === 'validating' ? 'is validating before download' : 'download added'}`);
+      onSubmitted?.();
     } catch (error) {
       notify(`qBittorrent submission failed: ${error.message}`, 'error');
     } finally {

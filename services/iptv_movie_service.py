@@ -1,7 +1,9 @@
 import hashlib
 import json
+import logging
 from contextlib import nullcontext
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -42,14 +44,18 @@ from .iptv_tmdb import (
     collection_part_number,
     combine_provider_title_evidence,
     extract_year,
+    interpretation_variant_title,
     interpreted_title_evidence,
     normalize_tmdb_movie,
     parse_provider_title,
+    proposal_candidates,
     provider_id_matches,
     recovery_candidate_facts,
     recovery_rival_plausible,
     score_candidate,
     verify_recovery_candidate,
+    web_research_film_record,
+    web_research_movie_evidence,
 )
 from .iptv_xtream import XtreamError
 from .process_liveness import pid_alive
@@ -138,7 +144,9 @@ class IPTVMovieService:
     WORKER_PREPARATION_BATCH_SIZE = 100
     WORKER_GRACEFUL_STOP_SECONDS = 0.75
     WORKER_FORCED_STOP_SECONDS = 0.35
-    def __init__(self, provider_root, provider_id, raw_service, metadata_settings, *, tmdb_client_factory=None, process_factory=None, ollama_runner=None):
+    def __init__(self, provider_root, provider_id, raw_service, metadata_settings, *, tmdb_client_factory=None,
+                 process_factory=None, ollama_runner=None, on_handoff_ready=None, handoff_binding_factory=None,
+                 maintenance_handoffs=None):
         self.provider_id = str(provider_id or "")
         self.root = Path(provider_root).resolve()
         self.raw_service = raw_service
@@ -146,10 +154,14 @@ class IPTVMovieService:
         self.tmdb_client_factory = tmdb_client_factory or (lambda: IPTVTMDBClient(self.metadata_settings))
         self.process_factory = process_factory or subprocess.Popen
         self.ollama_runner = ollama_runner or self._run_ollama
+        self.on_handoff_ready = on_handoff_ready
+        self.handoff_binding_factory = handoff_binding_factory
+        self.maintenance_handoffs = maintenance_handoffs
         self._store = None
         self._store_lock = threading.RLock()
         self._projection_lock = threading.RLock()
         self._projection_thread = None
+        self._projection_requested = False
         self._closing = False
         self._latest_job_references = {"match": None, "rebuild": None}
         with self._process_lock:
@@ -200,12 +212,12 @@ class IPTVMovieService:
                 self._store = IPTVMovieStore(self.root, self.provider_id)
             return self._store
 
-    def _ready_store(self):
+    def _ready_store(self, *, read_only=False):
         if not self.database_path.is_file():
             return None
         if IPTVMovieStore.inspect_schema_version(self.database_path) != MOVIE_SCHEMA_VERSION:
             return None
-        return self.store
+        return IPTVMovieStore(self.root, self.provider_id, read_only=True) if read_only else self.store
 
     def _raw_connection(self):
         database_path = Path(self.raw_service.store.database_path).resolve()
@@ -260,8 +272,9 @@ class IPTVMovieService:
             history = {
                 str(row["item_id"]): dict(row)
                 for row in connection.execute(
-                    f"SELECT * FROM watch_history WHERE kind='movie' AND item_id IN ({placeholders})",
-                    source_ids,
+                    f"""SELECT * FROM watch_history WHERE kind='movie' AND last_watched>0
+                        AND account_key IN ('',?) AND item_id IN ({placeholders}) ORDER BY last_watched""",
+                    (self.raw_service.provider_key(), *source_ids),
                 )
             }
             memberships = []
@@ -283,40 +296,64 @@ class IPTVMovieService:
             )
         self.store.finish_projection(generation, lease_token=lease_token)
 
-    def _projection_worker(self, generation, total, lease_token):
-        connection = self._raw_connection()
+    def _projection_input(self, connection):
+        connection.execute("BEGIN")
+        generation = self._raw_state(connection)["generation"]
+        total = connection.execute("SELECT COUNT(*) FROM items WHERE kind='movie'").fetchone()[0]
+        return generation, total
+
+    def _projection_worker(self, generation, lease_token):
         try:
-            self._project_raw_movies(connection, generation, total, lease_token)
+            while True:
+                connection = self._raw_connection()
+                try:
+                    current, total = self._projection_input(connection)
+                    if current != generation:
+                        generation = current
+                        if not self.store.begin_projection(current, total, lease_token):
+                            return
+                    self._project_raw_movies(connection, current, total, lease_token)
+                except Exception as error:
+                    self.store.projection_failed(lease_token, str(error))
+                finally:
+                    connection.close()
+                with self._projection_lock:
+                    if not self._projection_requested or self._closing:
+                        self._projection_thread = None
+                        return
+                    self._projection_requested = False
+                    if self._raw_state()["generation"] == generation:
+                        self._projection_thread = None
+                        return
         except Exception as error:
             self.store.projection_failed(lease_token, str(error))
         finally:
-            connection.close()
+            with self._projection_lock:
+                if self._projection_thread is threading.current_thread():
+                    self._projection_thread = None
 
     def start_projection(self, *, wait=False):
         with self._projection_lock:
-            connection = self._raw_connection()
-            try:
-                state = self._raw_state(connection)
-                total = connection.execute("SELECT COUNT(*) FROM items WHERE kind='movie'").fetchone()[0]
-            finally:
-                connection.close()
             store = self.store
-            if store.source_generation() == state["generation"]:
-                return store.projection_status()
-            active = self._projection_thread
-            if active is not None and active.is_alive():
-                return store.projection_status()
-            token = store.begin_projection(state["generation"], total)
-            if not token:
-                return store.projection_status()
-            thread = threading.Thread(
-                target=self._projection_worker,
-                args=(state["generation"], int(total), token),
-                name=f"cp-iptv-movie-projection-{self.provider_id[:8]}",
-                daemon=True,
-            )
-            self._projection_thread = thread
-            thread.start()
+            thread = self._projection_thread
+            if thread is not None and thread.is_alive():
+                self._projection_requested = True
+            else:
+                connection = self._raw_connection()
+                try:
+                    generation, total = self._projection_input(connection)
+                finally:
+                    connection.close()
+                if store.source_generation() == generation:
+                    return store.projection_status()
+                token = store.begin_projection(generation, total)
+                if not token:
+                    return store.projection_status()
+                thread = threading.Thread(target=self._projection_worker, args=(generation, token),
+                    name=f"cp-iptv-movie-projection-{self.provider_id[:8]}", daemon=True)
+                self._projection_requested = False
+                self._projection_thread = thread
+                thread.start()
         if wait:
             thread.join()
         return store.projection_status()
@@ -339,12 +376,14 @@ class IPTVMovieService:
             }
         return store.projection_status()
 
-    def bulk_catalog_continuation(self, keys, filters, apply_id, receipt_keys):
+    def bulk_catalog_continuation(self, keys, filters, apply_id, receipt_keys, *, evidence_reader=None,
+                                  enrichment_run_id=None):
         raw_generation = self._raw_state()['generation']
         store = self._ready_store()
         if not store or self.raw_service.sync_status()['state'] == 'running':
             raise IPTVSelectionError('iptv_projection_in_progress', 'Finish preparing provider movies in IPTV Metadata before resuming.')
-        generation, eligible = store.bulk_catalog_continuation(keys, filters, raw_generation)
+        generation, eligible = store.bulk_catalog_continuation(keys, filters, raw_generation,
+            evidence_reader=evidence_reader, enrichment_run_id=enrichment_run_id)
         if self.raw_service.sync_status()['state'] == 'running' or self._raw_state()['generation'] != raw_generation:
             raise IPTVSelectionError('iptv_projection_in_progress', 'Finish preparing provider movies in IPTV Metadata before resuming.')
         if not apply_id:
@@ -444,7 +483,7 @@ class IPTVMovieService:
                 offset += len(rows)
         return totals
 
-    def classify_catalog_batch(self, *, limit=WORKER_PREPARATION_BATCH_SIZE):
+    def classify_catalog_batch(self, *, limit=WORKER_PREPARATION_BATCH_SIZE, enrichment_token=''):
         """Apply one deterministic classification page on the worker process.
 
         Ollama is intentionally excluded here. Automatic enrichment must not
@@ -454,6 +493,16 @@ class IPTVMovieService:
         store = self._ready_store()
         if store is None:
             raise RuntimeError("Provider movies are still being prepared")
+        generation = store.source_generation()
+        if store.bulk_selection_current(generation):
+            try:
+                return self._classify_prepared_page(store, generation, limit, enrichment_token)
+            except IPTVSelectionError as error:
+                if error.code != 'iptv_selection_changed':
+                    raise
+        return {"processed": 0, "classified": 0, "review": 0, "locked": 0, "waiting_for_projection": True}
+
+    def _classify_prepared_page(self, store, generation, limit, enrichment_token):
         rows = store.classification_rows(
             only_pending=True,
             limit=min(self.WORKER_PREPARATION_BATCH_SIZE, max(1, int(limit or 1))),
@@ -470,14 +519,19 @@ class IPTVMovieService:
             playlist_id = row.get("playlist_id") or ""
             playlist_decision = playlist_decisions.get(playlist_id)
             if playlist_decision is None:
-                playlist_decision = store.playlist_classification(playlist_id)
-                if (not playlist_decision or int(playlist_decision.get("classifier_version") or 0) != CLASSIFIER_VERSION
-                        or playlist_decision.get("playlist_name") != (row.get("playlist_name") or "")):
-                    playlist_decision = classify_playlist(
-                        row.get("playlist_name") or "", [row.get("provider_title") or ""]
-                    )
+                playlist_decision = store.playlist_classification(playlist_id) or {}
+                evidence = playlist_decision.get("evidence") or {}
+                sampled = "sample_categories" in evidence or "sample_count" in evidence
+                playlist_name = row.get("playlist_name") or ""
+                if not playlist_decision.get("manual_lock") and (
+                    playlist_decision.get("classifier_version") != CLASSIFIER_VERSION
+                    or playlist_decision.get("playlist_name") != playlist_name
+                    or (sampled and evidence.get("catalog_generation") != generation)
+                ):
+                    playlist_decision = classify_playlist(playlist_name, store.playlist_sample_titles(playlist_id))
+                    playlist_decision["evidence"]["catalog_generation"] = generation
                     store.save_playlist_classification(
-                        playlist_id, row.get("playlist_name") or "", playlist_decision
+                        playlist_id, playlist_name, playlist_decision, expected_generation=generation
                     )
                 playlist_decisions[playlist_id] = playlist_decision
             decision = classify_source(
@@ -490,20 +544,28 @@ class IPTVMovieService:
             totals["processed"] += 1
             bucket = "review" if self._store_category(decision.get("category")) == "unclassified" else "classified"
             totals[bucket] += 1
-        store.apply_classification_decisions(decisions)
+        store.apply_classification_decisions(decisions, expected_generation=generation, stable_projection=True,
+                                             enrichment_token=enrichment_token)
         return totals
 
-    def classification_preview(self, payload=None, *, ai_classifier=None, ai_provenance=None, selection_snapshot=None):
+    def classification_preview(self, payload=None, *, ai_classifier=None, ai_provenance=None, selection_snapshot=None, evidence_reader=None):
         payload = payload if isinstance(payload, dict) else {}
         selection = selection_snapshot or self.store.resolve_selection(
             mode=payload.get("selection_mode") or "explicit",
             selected_keys=payload.get("selected_keys") or [],
             filters=payload.get("filters") or {}, page=payload.get("page", 1),
-            page_size=payload.get("page_size", 50),
+            page_size=payload.get("page_size", 50), evidence_reader=evidence_reader,
         )
         if selection_snapshot and selection['catalog_generation'] != self.store.source_generation():
             raise ValueError('The provider catalog changed; create a new classification preview')
         rows_by_key = {key: self.store.source(key) for key in selection['source_keys']}
+        revision = payload.get('review_revision')
+        if revision is not None:
+            if not isinstance(revision, dict) or list(rows_by_key) != [revision.get('source_key')]:
+                raise ValueError('Choose a category for one listing.')
+            current = self.store.review_source(revision['source_key'])['review_revision']
+            if any(revision.get(key) != value for key, value in current.items()):
+                raise IPTVSelectionError('iptv_review_changed', 'This listing changed. Refresh the review list.')
         proposals = []
         forced = self._store_category(payload.get("category")) if payload.get("category") else ""
         if forced and forced == "unclassified":
@@ -563,14 +625,19 @@ class IPTVMovieService:
                 "category": self._store_category(decision.get("category")),
                 "confidence": decision.get("confidence", 0), "method": decision.get("method", ""),
                 "evidence": decision.get("evidence") or {}, "review_reason": decision.get("review_reason") or "",
-                "locked": bool(row.get("classification_manual_lock")),
+                "locked": bool(row.get("classification_manual_lock")) and revision is None,
+                **({'previous_manual_lock': bool(row.get('classification_manual_lock'))} if revision is not None else {}),
             })
-        return {"provider_id": self.provider_id, "catalog_generation": selection["catalog_generation"], "selection_mode": selection["mode"], "proposals": proposals}
+        return {"provider_id": self.provider_id, "catalog_generation": selection["catalog_generation"],
+                "selection_mode": selection["mode"], "proposals": proposals,
+                **({'review_revision': revision} if revision is not None else {})}
 
-    def classification_apply(self, payload=None, *, preserve_manual_locks=False):
+    def classification_apply(self, payload=None, *, preserve_manual_locks=False, evidence_reader=None, authorize_review=None):
         payload = payload if isinstance(payload, dict) else {}
         expected_generation = int(payload.get("catalog_generation") or -1)
         if expected_generation != self.store.source_generation():
+            if 'review_revision' in payload:
+                raise IPTVSelectionError('iptv_review_changed', 'The catalog changed. Preview the classification again.')
             raise ValueError("The provider catalog changed; preview the classification again")
         proposals = [row for row in payload.get("proposals") or [] if isinstance(row, dict) and row.get("selected", True)]
         unresolved = [row.get('source_key') for row in proposals if self._store_category(row.get('category')) == 'unclassified']
@@ -579,8 +646,26 @@ class IPTVMovieService:
             "confidence": row.get("confidence", 1), "method": "manual-bulk",
             "evidence": row.get("evidence") or {}, "manual_lock": True,
         } for row in proposals if self._store_category(row.get('category')) != 'unclassified']
+        revision = payload.get('review_revision')
+        if revision is not None and (len(decisions) != 1 or len(proposals) != 1 or
+                decisions[0]['category'] not in {'film', 'plays', 'misc', 'sports', 'music'}):
+            raise ValueError('Choose a supported category for one listing.')
         result = self.store.apply_classification_decisions(decisions, manual=True, preserve_manual_locks=preserve_manual_locks,
-                                                           expected_generation=expected_generation)
+            expected_generation=expected_generation, review_revision=revision, authorize_review=authorize_review)
+        if revision is not None and result['applied']:
+            row = self.store.review_source(result['applied'][0])
+            result.update(category=row['category'], review_item=None, processing_status=None)
+            if row['category'] == 'film' and row['state'] in ('ambiguous', 'unmatched', 'unprocessed', 'provider-id-pending', 'search-pending'):
+                IPTVMovieStore.populate_review_actions([row], evidence_reader)
+                result['review_item'] = row
+                if row['state'] not in ('ambiguous', 'unmatched'):
+                    state = self.store.worker_control_status()['state']
+                    if state == 'paused':
+                        result['processing_status'] = 'paused'
+                    elif row['queue_status'] == 'running' and state == 'running':
+                        result['processing_status'] = 'running'
+                    elif row['queue_status'] in ('pending', 'cancelled', 'failed', None):
+                        result['processing_status'] = 'waiting'
         return {**result, 'skipped': unresolved}
 
     def list_movies(self, filters=None, page=1, page_size=30):
@@ -640,6 +725,22 @@ class IPTVMovieService:
         snapshot = self._raw_state()
         return store.movie(validate_movie_key(movie_key), snapshot["favorite_list_id"])
 
+    def favorite_cards(self, page):
+        """Decorate full movie cards without regrouping or changing favorite paging."""
+        store = self._ready_store(read_only=True)
+        if store is None:
+            return page  # Raw favorite playback remains available during projection.
+        favorite_list_id = self._raw_state()["favorite_list_id"]
+        items = []
+        for item in page.get("items", []):
+            if item.get("kind") == "movie":
+                try:
+                    item = {**item, **store.movie(f'source:{source_key(item["item_id"])}', favorite_list_id), 'favorite': True}
+                except KeyError:
+                    pass  # A removed source retains its existing unavailable favorite row.
+            items.append(item)
+        return {**page, "items": items}
+
     def sources(self, movie_key):
         store = self._ready_store()
         if store is None:
@@ -658,24 +759,49 @@ class IPTVMovieService:
         store = self._ready_store()
         if store is None:
             raise RuntimeError("Provider movies are still being prepared")
+        movie_key = store.membership_movie_key(movie_key)
         sources = store.sources(movie_key)
         available = [source for source in sources if source.get("available")]
-        if not available:
+        if favorite and not available:
             raise ValueError("This IPTV movie has no available source")
         if favorite:
             self.raw_service.set_favorite("movie", available[0]["item_id"], True)
         else:
             for source in sources:
                 self.raw_service.set_favorite("movie", source["item_id"], False)
+        favorite_list = self._favorites_list()
+        store.set_list_membership(
+            favorite_list["list_id"], movie_key, bool(favorite), snapshot=(available or sources or [{}])[0]
+        )
+        return bool(favorite)
+
+    def _favorites_list(self):
         favorite_list = next(
             (row for row in self.raw_service.lists(include_system=True) if row.get("system_type") == "favorites"),
             None,
         )
         if not favorite_list:
             raise RuntimeError("The provider Favorites list is unavailable")
-        store.set_list_membership(
-            favorite_list["list_id"], movie_key, bool(favorite), snapshot=available[0]
-        )
+        return favorite_list
+
+    def set_source_favorite(self, item_id, favorite):
+        store = self._ready_store(read_only=True)
+        if store is None:
+            return self.raw_service.set_favorite('movie', item_id, favorite)
+        key = f'source:{source_key(item_id)}'
+        source = store.source(key.removeprefix('source:'))
+        if source is None:
+            return self.raw_service.set_favorite('movie', item_id, favorite)
+        store = self._ready_store()
+        if store is None:
+            return self.raw_service.set_favorite('movie', item_id, favorite)
+        # Recent/raw callers retain their exact listing target. The movie group
+        # reflects whether any of its raw listings remains favorited.
+        self.raw_service.set_favorite('movie', item_id, favorite)
+        movie_key = store.membership_movie_key(key)
+        sources = store.sources(movie_key)
+        included = self.raw_service.any_favorite('movie', [row['item_id'] for row in sources])
+        store.set_list_membership(self._favorites_list()['list_id'], movie_key, included, snapshot=source)
         return bool(favorite)
 
     def set_list_membership(self, movie_key, list_id, included):
@@ -686,6 +812,7 @@ class IPTVMovieService:
         store = self._ready_store()
         if store is None:
             raise RuntimeError("Provider movies are still being prepared")
+        movie_key = store.membership_movie_key(movie_key)
         sources = store.sources(movie_key)
         available = [source for source in sources if source.get("available")]
         if included and not available:
@@ -700,9 +827,21 @@ class IPTVMovieService:
         )
         return bool(included)
 
-    def manual_search(self, movie_key, query="", year=0, tmdb_id=None):
-        catalog_generation = self.store.source_generation()
-        movie = self.movie(movie_key)
+    def manual_search(self, movie_key, query="", year=0, tmdb_id=None, *, review_play_account=None):
+        if review_play_account is not None:
+            key = validate_movie_key(movie_key)
+            store = self._ready_store(read_only=True)
+            if not store or not key.startswith('source:'):
+                raise IPTVSelectionError('iptv_review_changed', 'Refresh this provider listing before searching.')
+            movie = store.review_source(key.removeprefix('source:'))
+            if (movie['category'] != 'plays' or not store.can_review_match(movie) or movie['manual_lock'] or
+                    movie['state'] not in ('ambiguous', 'unmatched', 'unprocessed') or movie['queue_status'] == 'running'):
+                raise IPTVSelectionError('iptv_review_changed', 'This listing is no longer available for manual Play matching.')
+            revision = movie['review_revision']
+            catalog_generation = revision['catalog_generation']
+        else:
+            catalog_generation = self.store.source_generation()
+            movie = self.movie(movie_key)
         if movie.get('category') in {'sports', 'music'}:
             raise ValueError('This source classification only supports provider metadata')
         raw_title = str(query or movie.get("provider_title") or movie.get("name") or "").strip()
@@ -750,6 +889,10 @@ class IPTVMovieService:
                 "warnings": [] if year_agreement else ["Release year conflicts with the provider source"],
             })
         items.sort(key=lambda row: ({"validated": 0, "plausible": 1, "low-relevance": 2}[row["result_class"]], -row["score"], row["tmdb_id"]))
+        if review_play_account is not None:
+            after = store.review_source(movie['source_key'])
+            if after['review_revision'] != revision or after['queue_status'] == 'running':
+                raise IPTVSelectionError('iptv_review_changed', 'This Play changed during the search. Refresh the listing.')
         return {
             "query": parsed.get("primary_alias") or raw_title,
             "year": target_year,
@@ -757,9 +900,12 @@ class IPTVMovieService:
             "attempts": attempts,
             "items": items,
             "catalog_generation": catalog_generation,
+            **({'review_revision': {**revision, 'account_id': review_play_account},
+                'category': 'plays'} if review_play_account is not None else {}),
         }
 
-    def manual_match(self, movie_key, tmdb_id, *, expected_category=None, expected_generation=None):
+    def manual_match(self, movie_key, tmdb_id, *, expected_category=None, expected_generation=None,
+                     review_revision=None, expected_candidate=None, authorize_review=None):
         movie_key = validate_movie_key(movie_key)
         store = self._ready_store()
         if store is None:
@@ -776,27 +922,26 @@ class IPTVMovieService:
         snapshot = client.normalized_movie(tmdb_id)
         if int(snapshot.get('tmdb_id') or 0) != int(tmdb_id):
             raise ValueError('TMDB returned a different identity')
-        play_localization = None
-        if category == 'plays' and snapshot.get('original_language') == 'ar':
+        if expected_candidate is not None:
+            if not isinstance(expected_candidate, dict) or (
+                    expected_candidate.get('tmdb_id') != snapshot['tmdb_id']
+                    or expected_candidate.get('title') != snapshot['title']
+                    or extract_year(expected_candidate.get('year')) != extract_year(snapshot.get('release_date') or snapshot.get('year'))):
+                raise IPTVSelectionError('iptv_review_changed', 'The TMDB candidate changed. Compare the current details before saving.')
+        return self._save_manual_match(store, client, movie_key, snapshot, evidence={"tmdb_id": int(tmdb_id)},
+            expected_category=category, expected_generation=generation, review_revision=review_revision,
+            authorize_review=authorize_review)
+
+    @staticmethod
+    def _save_manual_match(store, client, movie_key, snapshot, **write_checks):
+        localization = None
+        if snapshot.get('original_language') == 'ar':
             try:
-                play_localization = client.normalized_movie(tmdb_id, language='ar-SA')
+                localization = client.normalized_movie(snapshot['tmdb_id'], language='ar-SA')
             except IPTVTMDBError:
                 pass  # The verified base snapshot still supplies metadata.
-        next_key = store.apply_match(
-            movie_key,
-            snapshot,
-            manual=True,
-            method="manual",
-            confidence=100,
-            evidence={"tmdb_id": int(tmdb_id)},
-            expected_category=category,
-            expected_generation=generation,
-        )
-        if play_localization:
-            store.save_localization(tmdb_id, 'ar-SA', play_localization)
-        elif category != 'plays' and snapshot.get("original_language") == "ar":
-            store.save_localization(tmdb_id, "ar-SA", client.normalized_movie(tmdb_id, language="ar-SA"))
-        return next_key
+        return store.apply_match(movie_key, snapshot, manual=True, method="manual", confidence=100,
+                                 localization=localization, **write_checks)
 
     def fusion_preview(self, *, limit=500):
         """Preview bounded, independently validated same-provider fusion repairs."""
@@ -1028,7 +1173,10 @@ class IPTVMovieService:
             "provider_id_validation": provider_evidence,
             "fallback_search": {
                 "parsed": parsed, "attempts": attempts,
-                "candidates": [{"tmdb_id": int(row.get("id") or 0), "score": row.get("match_score", 0), "alias": row.get("search_alias"), "phase": row.get("search_phase")} for row in decision["candidates"][:5]],
+                "candidates": [{"tmdb_id": int(row.get("id") or 0), "title": row.get('title') or row.get('original_title') or '',
+                                "year": extract_year(row.get('release_date')), "identity_conflict": row.get('identity_conflict') or '',
+                                "score": row.get("match_score", 0), "alias": row.get("search_alias"), "phase": row.get("search_phase")}
+                               for row in decision["candidates"][:5]],
             },
         }
         state = decision["state"]
@@ -1155,6 +1303,12 @@ class IPTVMovieService:
                 waiting = [service for service in self._instances.values() if service.provider_id != self.provider_id]
         if self._closing:
             return
+        if self.on_handoff_ready:
+            try:
+                if self.store.pending_maintenance_handoffs(completion_token=token):
+                    self.on_handoff_ready(self.provider_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Automatic IPTV Maintenance handoff notification failed")
         for service in waiting:
             try:
                 if service.enrichment_status().get("state") == "waiting-capacity":
@@ -1249,17 +1403,23 @@ class IPTVMovieService:
                     or store.projection_status()["state"] != "complete"
                     or store.source_generation() != self._raw_state()["generation"]):
                 raise RuntimeError("Finish preparing provider movies before starting metadata enrichment")
-        with self._process_lock:
+        control_lock = self.maintenance_handoffs.lock if self.maintenance_handoffs else nullcontext()
+        with control_lock, self._process_lock:
             existing = self._existing_local_worker_start()
             if existing is not None:
                 return self._merge_control_status(existing)
             self.metadata_settings.credential()
+            binding = None
+            if self.handoff_binding_factory and not diagnostic and not queued:
+                status = self.store.worker_control_status()
+                if status['automatic_maintenance_enabled'] and (not resume or status['state'] in {'complete', 'cancelled'}):
+                    binding = self.handoff_binding_factory()
             if resume:
-                token = self.store.resume_worker(continue_after_restart=bool(continue_after_restart))
+                token = self.store.resume_worker(continue_after_restart=bool(continue_after_restart), handoff_binding=binding)
                 limit = self.store.worker_control_status()["diagnostic_limit"]
             else:
                 limit = self.WORKER_BATCH_LIMIT if diagnostic else 0
-                token = self.store.schedule_enrichment(consent=bool(consent), diagnostic_limit=limit)
+                token = self.store.schedule_enrichment(consent=bool(consent), diagnostic_limit=limit, handoff_binding=binding)
             self._spawn_worker(token, diagnostic_limit=limit)
         return self._merge_control_status(self.store.worker_control_status())
 
@@ -1270,16 +1430,18 @@ class IPTVMovieService:
         return self._launch_enrichment(resume=True, continue_after_restart=continue_after_restart)
 
     def cancel_enrichment(self):
+        if self.maintenance_handoffs:
+            return self.maintenance_handoffs.cancel_enrichment(self, self._cancel_enrichment_worker)
+        return self._cancel_enrichment_worker()
+
+    def _cancel_enrichment_worker(self):
         with self._process_lock:
             process = self._processes.get(self.provider_id)
             if process is not None and process.poll() is not None:
                 self._processes.pop(self.provider_id, None)
                 process = None
-        if process is None:
-            self.store.cancel_enrichment()
-        else:
-            self.store.worker_command("cancel")
-        return self._merge_control_status(self.store.worker_control_status())
+            status = self.store.cancel_enrichment() if process is None else self.store.worker_command("cancel")
+        return self._merge_control_status(status)
 
     def _merge_control_status(self, control, *, status_stale=False):
         """Publish the exact provider-local transactional summary."""
@@ -1302,6 +1464,7 @@ class IPTVMovieService:
                 "started_at": 0, "finished_at": 0, "generation": 0,
                 "source_generation": 0, "sources": 0, "queue": {}, "matches": {},
                 "batch_limit": self.WORKER_BATCH_LIMIT,
+                "automatic_maintenance_enabled": False, "maintenance_handoff": None,
             }
         try:
             status = self._public_worker_status({
@@ -1329,11 +1492,41 @@ class IPTVMovieService:
         status["latest_jobs"] = self._latest_job_references
         return status
 
-    def metadata_review(self, view="needs-review", page=1, page_size=50, filters=None):
-        store = self._ready_store()
+    def compare_review_matches(self, movie_key, *, evidence_reader=None):
+        key = validate_movie_key(movie_key)
+        if not key.startswith('source:'):
+            raise ValueError('Compare one provider listing at a time.')
+        store = self._ready_store(read_only=True)
         if store is None:
-            return {"view": view, "items": [], "page": page, "page_size": page_size, "total": 0}
-        return store.review_queue(view, page=page, page_size=page_size, filters=filters)
+            raise ValueError('Provider movies are being prepared. Refresh the review list.')
+        row = store.review_source(key.removeprefix('source:'))
+        IPTVMovieStore.populate_review_actions([row], evidence_reader)
+        if row['review_action'] != 'compare' or row['manual_lock'] or row['state'] not in ('ambiguous', 'unmatched'):
+            raise IPTVSelectionError('iptv_review_changed', 'This listing changed. Refresh the review list.')
+        client = self.tmdb_client_factory()
+        checked = []
+        for candidate in row['review_candidates']:
+            movie = _tmdb_record_if_found(client.normalized_movie, candidate['tmdb_id'])
+            if not movie or movie.get('tmdb_id') != candidate['tmdb_id']:
+                continue
+            facts = {**candidate, 'title': movie['title'], 'year': extract_year(movie.get('release_date') or movie.get('year'))}
+            # A previous year conflict may no longer apply to the current TMDB record.
+            if facts['year'] != candidate['year']:
+                facts['reason'] = 'The TMDB release year changed since the saved suggestion.'
+            facts['reason'] = IPTVMovieStore.review_conflict(self._source_title_evidence(row)['year'], facts)
+            checked.append(facts)
+        current = store.review_source(row['source_key'])
+        if any(row['review_revision'].get(field) != value for field, value in current['review_revision'].items()):
+            raise IPTVSelectionError('iptv_review_changed', 'This listing changed while checking TMDB. Refresh the review list.')
+        return {'review_item': row, 'items': checked, 'catalog_generation': row['review_revision']['catalog_generation']}
+
+    def metadata_review(self, view="needs-review", page=1, page_size=50, filters=None, *, evidence_reader=None):
+        combined = view == 'unmatched' and (filters or {}).get('review_scope') == 'leftovers'
+        store = self._ready_store(read_only=True)
+        if store is None:
+            return {"view": view, "items": [], "page": page, "page_size": page_size, "total": None if combined else 0,
+                    **({'ready': False, 'projection': self.projection_status(), 'queue_total': None} if combined else {})}
+        return store.review_queue(view, page=page, page_size=page_size, filters=filters, evidence_reader=evidence_reader)
 
     def prioritize_movies(self, movie_keys):
         store = self._ready_store()
@@ -1353,27 +1546,221 @@ class IPTVMovieService:
         count = self.store.re_evaluate_stale()
         return {**self.enrichment_status(), "requeued": count}
 
-    @staticmethod
-    def _source_title_evidence(source):
-        return combine_provider_title_evidence(
-            source.get("provider_title"), source.get("provider_year"),
-            source.get("detail_title"), source.get("detail_year"),
-            playlist_name=source.get("playlist_name"),
-        )
+    _source_title_evidence = staticmethod(IPTVMovieStore.source_title_evidence)
 
     def bulk_tmdb_client(self):
         return _CachingTMDBClient(self.tmdb_client_factory())
 
-    def recheck_bulk_search(self, source, saved, client):
+    def web_research_eligible(self, source, saved):
+        if (not source or not saved or saved.get('outcome') not in ('unmatched', 'review')
+                or saved.get('apply_state') == 'applied'
+                or not str(source.get('provider_title') or '').strip()
+                or source.get('category') not in ('film', 'unclassified')
+                or source.get('classification_manual_lock') or source.get('match_manual_lock')
+                or source.get('match_state') not in ('unprocessed', 'unmatched', 'ambiguous')
+                or source.get('queue_status') == 'running' or not source.get('handoff_evidence_current', True)):
+            return False
+        evidence = saved.get('evidence') or {}
+        interpretation = evidence.get('interpretation') or {}
+        if (saved.get('category') not in ('film', 'unclassified') or evidence.get('verification_error')
+                or evidence.get('first_pass_invalid_response') or evidence.get('web_research')
+                or interpretation.get('category') not in (None, 'Film') and not interpretation.get('uncertain')):
+            return False
+        if classify_source(source['provider_title'], source.get('playlist_name'))['category'] not in ('Film', 'unclassified'):
+            return False
+        episode = r'\b(?:s\d{1,3}\s*e\d{1,3}|season\s+\d+\s+episode\s+\d+|(?:الحلقة|حلقه)\s*\d+)\b'
+        if any(re.search(episode, value or '', re.I) for value in (source['provider_title'], source.get('detail_title'))):
+            return False
+        parsed = self._source_title_evidence(source, preserve_numbered_brackets=True)
+        if not IPTVMovieStore._saved_review_matches_source(saved, source, parsed):
+            return False
+        group = evidence.get('interpretation_group')
+        if group and group != self.bulk_interpretation_group(source):
+            return False
+        revisions = ('source_revision', 'classification_revision', 'match_revision')
+        if any(field not in saved for field in revisions) and not (group and evidence.get('identity')):
+            return False
+        if saved.get('source_revision', source['source_revision']) != source['source_revision']:
+            return False
+        if all(saved.get(field, source[field]) == source[field] for field in revisions[1:]):
+            return True
+        # A step-two Film category write also records its unresolved match. Only
+        # recognize that write when the current classification/audit and match
+        # still carry this proposal's evidence.
+        if saved.get('classification_apply_state') != 'applied' or source['category'] != saved.get('category'):
+            return False
+        with self.store.connection() as connection:
+            receipt = connection.execute("""SELECT a.previous_json,sc.evidence_json,m.evidence_json
+                FROM decision_audit a JOIN source_classifications sc USING(source_key)
+                JOIN source_matches m USING(source_key) WHERE a.source_key=? AND a.domain='classification'
+                AND a.job_id=? AND a.method='chatgpt-bulk' AND a.created_at=sc.updated_at
+                AND sc.updated_at=? AND m.updated_at=? AND m.method='chatgpt-bulk' LIMIT 1""",
+                (source['source_key'], saved.get('apply_id'), source['classification_revision'], source['match_revision'])).fetchone()
+        return bool(receipt and json.loads(receipt[0]).get('updated_at') == saved.get('classification_revision')
+                    and json.loads(receipt[1]) == evidence == json.loads(receipt[2]))
+
+    def web_research_evidence(self, source, saved):
+        from .iptv_web_research import safe_research_evidence
+
+        provider = safe_research_evidence(self._bulk_provider_facts(source))
+        for field, limit in {'title': 240, 'playlist': 100, 'detail_title': 240, 'duration': 32,
+                             'cast': 360, 'director': 160, 'plot': 480}.items():
+            provider[field] = provider[field][:limit]
+        parsed = combine_provider_title_evidence(provider['title'], provider.get('year'), provider['detail_title'],
+                                                 provider.get('detail_year'), playlist_name=provider['playlist'],
+                                                 preserve_numbered_brackets=True)
+        prior = saved.get('evidence') or {}
+        interpretation = prior.get('interpretation') or {}
+        hints = [interpretation.get('title'), *(interpretation.get('aliases') or []), *(prior.get('search_hints') or [])]
+        rejected = proposal_candidates(saved)
+        if not source.get('match_stale'):
+            try:
+                native = json.loads(source.get('match_evidence_json') or '{}')
+            except (ValueError, TypeError):
+                native = {}
+            rejected += proposal_candidates({'evidence': native})
+        unique = {}
+        for item in rejected:
+            unique.setdefault(item['tmdb_id'], dict(item, title=item['title'][:160], reason=item['reason'][:240]))
+        return safe_research_evidence({**provider, 'aliases': [alias[:180] for alias in parsed['aliases'][:6]],
+                           'prior_hints': list(dict.fromkeys(hint[:160] for hint in hints if isinstance(hint, str) and hint))[:6],
+                           'prior_reason': (saved.get('review_reason') or '')[:400],
+                           'rejected_candidates': list(unique.values())[:8]})
+
+    def web_research_proposal(self, source, saved, answer, client):
+        prior = saved.get('evidence') or {}
+        research = {'kind': 'unknown', 'reason': '', 'sources': [], 'candidates': [], 'verification': []}
+        evidence = {key: value for key, value in prior.items() if key not in ('candidates', 'candidate', 'recovery', 'fallback_search')}
+        evidence.update(web_research=research, candidates=[])
+        key = saved['source_key']
+        category = (source or {}).get('category', 'unclassified')
+        row = {'source_key': key, 'proposal_id': key, 'provider_title': saved.get('provider_title', ''),
+               'provider_year': saved.get('provider_year'), 'previous_category': category, 'category': category,
+               'classification_confidence': (source or {}).get('classification_confidence', 0),
+               'method': 'chatgpt-bulk', 'outcome': 'review', 'recommendation': 'review', 'confidence': 0,
+               'candidate_tmdb_id': 0, 'locked': bool((source or {}).get('classification_manual_lock')),
+               'match_manual_lock': bool((source or {}).get('match_manual_lock')), 'evidence': evidence}
+        if saved.get('classification_apply_state'):
+            row.update({key: value for key, value in saved.items() if key.startswith('classification_apply_')})
+            row['classification_previous_category'] = saved.get('classification_previous_category', saved.get('previous_category'))
+            row['classification_apply_id'] = saved.get('classification_apply_id') or saved.get('apply_id')
+
+        def review(reason):
+            return dict(row, review_reason=reason, warnings=[reason])
+
+        if not self.web_research_eligible(source, saved):
+            return review('The listing changed or is no longer eligible for film research.')
+        row.update({field: source[field] for field in ('source_revision', 'match_revision', 'classification_revision', 'catalog_generation')})
+        research['prior'] = self.web_research_evidence(source, saved)
+        research['prior_proposal'] = {key: prior[key] for key in ('candidate', 'candidates', 'recovery', 'fallback_search') if key in prior}
+        research['prior_proposal'].update({key: saved[key] for key in
+            ('outcome', 'review_reason', 'category', 'classification_confidence', 'previous_category', 'warnings') if key in saved})
+        kind = answer.get('kind') if isinstance(answer, dict) else None
+        if kind not in ('film', 'series', 'concert', 'other', 'unknown'):
+            return review('Web research did not return a usable result.')
+        research.update(kind=kind, reason=answer.get('reason') or '', sources=answer.get('sources') or [],
+                        candidates=answer.get('candidates') or [])
+        if kind != 'film':
+            return review(research['reason'] or 'The web sources did not identify a film.')
+        parsed = self._source_title_evidence(source, preserve_numbered_brackets=True)
+        provider = self._bulk_provider_facts(source)
+        candidates, verification = web_research_movie_evidence(client, provider, parsed, research)
+        research['verification'] = verification
+        row['research_fingerprints'] = {str(movie['id']): self._bulk_candidate_fingerprint(movie, web_research=True) for movie in candidates}
+        row['research_proofs'] = {str(movie['id']): self._bulk_candidate_proof(movie) for movie in candidates}
+        for movie in candidates:
+            facts = recovery_candidate_facts(movie)
+            evidence['candidates'].append({'tmdb_id': movie['id'], 'title': movie['title'],
+                'year': extract_year(movie.get('release_date')), 'runtime_minutes': facts['runtime_minutes'],
+                'directors': facts['directors'][:3]})
+        verified = [item for item in verification if item['verified']]
+        if len(verified) != 1:
+            if len(verified) > 1:
+                return review(BULK_RECOVERY_REASONS['recovery_competing_identities'])
+            reasons = [item['reason'] for item in verification]
+            return review(BULK_RECOVERY_REASONS.get(next(iter(reasons), ''), '')
+                          or 'The web sources and TMDB could not independently verify a film identity.')
+        identity = verified[0]['tmdb_id']
+        evidence['candidate'] = next(candidate for candidate in evidence['candidates'] if candidate['tmdb_id'] == identity)
+        return dict(row, outcome='verified', category='film', recommendation='recommended', confidence=100,
+                    classification_confidence=max(.9, row['classification_confidence']), candidate_tmdb_id=identity,
+                    candidate_fingerprint=row['research_fingerprints'][str(identity)], tmdb_proof=row['research_proofs'][str(identity)],
+                    bulk_automatic=True, review_reason='', warnings=[])
+
+    def confirm_web_research_candidate(self, saved, tmdb_id, *, authorize_review):
+        evidence = saved.get('evidence') or {}
+        revision_fields = ('source_revision', 'classification_revision', 'match_revision', 'catalog_generation')
+        fingerprint = (saved.get('research_fingerprints') or {}).get(str(tmdb_id))
+        if (type(tmdb_id) is not int or not fingerprint or saved.get('outcome') != 'review'
+                or not evidence.get('web_research') or saved.get('apply_state') == 'applied'
+                or not any(row['tmdb_id'] == tmdb_id for row in evidence.get('candidates', []))
+                or any(type(saved.get(field)) not in (int, float) for field in revision_fields)):
+            raise IPTVSelectionError('iptv_review_changed', 'Select a current candidate from this research result.')
+        client = self.bulk_tmdb_client()
+        movie = _tmdb_record_if_found(client.movie, tmdb_id)
+        proof = (saved.get('research_proofs') or {}).get(str(tmdb_id), {})
+        if (not movie or movie.get('id') != tmdb_id or self._bulk_candidate_fingerprint(movie, web_research=True) != fingerprint
+                or not self._bulk_proof_current(client, movie, proof)):
+            raise IPTVSelectionError('iptv_review_changed', 'The TMDB candidate changed. Research the listing again.')
+        return self._save_manual_match(self.store, client, 'source:' + saved['source_key'], normalize_tmdb_movie(movie),
+            evidence=evidence, expected_category=saved['previous_category'],
+            review_revision=self._web_research_revision(saved), authorize_review=lambda _: authorize_review(),
+            research_review=True)
+
+    def _web_research_revision(self, proposal):
+        return dict(provider_id=self.provider_id, **{field: proposal[field] for field in
+                    ('source_key', 'source_revision', 'classification_revision', 'match_revision', 'catalog_generation')})
+
+    def current_bulk_retry_evidence(self, source, saved):
+        """Keep previous interpretation hints only while the listing identifies the same work."""
+        if not self.bulk_inference_eligible(source) or not saved:
+            return {}
+        evidence = saved.get('evidence')
+        parsed = self._source_title_evidence(source, preserve_numbered_brackets=
+            isinstance(evidence, dict) and bool(evidence.get('interpretation_group')))
+        if not IPTVMovieStore._saved_review_matches_source(saved, source, parsed):
+            return {}
+        interpretation = evidence.get('interpretation') if isinstance(evidence, dict) else None
+        if not isinstance(interpretation, dict):
+            return {}
+        if evidence.get('interpretation_group') and evidence['interpretation_group'] != self.bulk_interpretation_group(source):
+            return {}
+        from .chatgpt_skills import IPTV_BULK_ROW_SCHEMA, validate_schema
+        try:
+            validate_schema(IPTV_BULK_ROW_SCHEMA, interpretation)
+        except ValueError:
+            return {}
+        if interpreted_title_evidence(parsed, interpretation)['bulk_identity'] != evidence.get('identity'):
+            return {}
+        return saved
+
+    def recheck_bulk_search(self, source, saved, client, **proposal_options):
         """Use saved title hints only when the current listing still supports them."""
         if (not source or source.get('match_state') in ACCEPTED_STATES or source.get('classification_manual_lock')
                 or not self.bulk_inference_eligible(source)):
             return None
+        if saved['evidence'].get('interpretation_group') and not self.current_bulk_retry_evidence(source, saved):
+            return None
         prior, interpretation = saved['evidence']['identity'], saved['evidence']['interpretation']
-        current = interpreted_title_evidence(self._source_title_evidence(source), interpretation)['bulk_identity']
+        parsed = self._source_title_evidence(source, preserve_numbered_brackets=bool(saved['evidence'].get('interpretation_group')))
+        current = interpreted_title_evidence(parsed, interpretation)['bulk_identity']
         if current != prior:
             return None
-        return self.bulk_source_proposal(source, client, interpretation=interpretation, interpreted=True, automatic=True)
+        result = self.bulk_source_proposal(source, client, interpretation=interpretation, interpreted=True, automatic=True,
+                                           **proposal_options)
+        for field in ('interpretation_group', 'interpretation_source_key'):
+            if field in saved['evidence']:
+                result['evidence'][field] = saved['evidence'][field]
+        return result
+
+    @staticmethod
+    def bulk_interpretation_group(source):
+        title = interpretation_variant_title(source['provider_title'])
+        # An empty title cannot establish that two sources describe the same work.
+        context = [title or source['source_key'], source.get('provider_year'),
+                   interpretation_variant_title(source.get('detail_title')), source.get('detail_year'),
+                   interpretation_variant_title(source.get('playlist_name')), source.get('provider_tmdb_id')]
+        return hashlib.sha256(json.dumps(context, ensure_ascii=False).encode()).hexdigest()
 
     @staticmethod
     def _bulk_provider_facts(source):
@@ -1399,9 +1786,12 @@ class IPTVMovieService:
                            'plot': value('provider_plot', 'plot', 'description')})
 
     @staticmethod
-    def _bulk_candidate_fingerprint(movie):
+    def _bulk_candidate_fingerprint(movie, *, web_research=False):
         facts = recovery_candidate_facts(movie, localized=False)
         facts['collection'] = (movie.get('belongs_to_collection') or {}).get('id')
+        if web_research:
+            facts['film_record'] = web_research_film_record(movie, movie['id'])
+            facts['homepage'] = movie.get('homepage') or ''
         return hashlib.sha256(json.dumps(facts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
@@ -1527,7 +1917,7 @@ class IPTVMovieService:
         return result
 
     def bulk_source_proposal(self, source, client, *, interpretation=None, interpreted=False, automatic=False,
-                             focused_search=True, auto_classify=False):
+                             focused_search=True, auto_classify=False, interpret_uncertain=False):
         """Prepare one review row, or return None when interpretation is still needed."""
         current = source['category']
         classification_locked = bool(source['classification_manual_lock'])
@@ -1542,6 +1932,9 @@ class IPTVMovieService:
         def outcome(kind, reason=''):
             result = {**row, 'outcome': kind, 'review_reason': reason,
                       'warnings': [reason] if reason else []}
+            if automatic and interpret_uncertain and kind in ('unmatched', 'review'):
+                result.update({field: source[field] for field in
+                               ('source_revision', 'match_revision', 'classification_revision')})
             if auto_classify and _eligible_bulk_classification(result):
                 result.update(classification_automatic=True, source_revision=source['source_revision'],
                               match_revision=source['match_revision'],
@@ -1569,17 +1962,24 @@ class IPTVMovieService:
         if automatic and classification_locked and category != 'film':
             return outcome('review', 'Manual classification lock preserved.')
 
-        parsed = self._source_title_evidence(source)
+        parsed = self._source_title_evidence(source, preserve_numbered_brackets=interpret_uncertain)
         hints = []
+        category_needs_review = False
         if interpreted:
             if interpretation is None:
                 if automatic:
                     row['evidence']['first_pass_invalid_response'] = True
                 return outcome('failed', 'ChatGPT did not return a valid row after repair.')
             row['evidence']['interpretation'] = dict(interpretation)
-            if interpretation['uncertain'] or interpretation['confidence'] < .9:
+            uncertain = interpretation['uncertain'] or interpretation['confidence'] < .9
+            if uncertain and not interpret_uncertain:
                 return outcome('review', 'ChatGPT could not classify this source confidently.')
-            if category == 'unclassified':
+            if uncertain and category == 'unclassified':
+                if local_category == 'film' and local['confidence'] >= .9:
+                    category, confidence = local_category, local['confidence']
+                else:
+                    category_needs_review = True
+            elif category == 'unclassified':
                 category = self._store_category(interpretation['category'])
                 confidence = interpretation['confidence']
             hints = list(dict.fromkeys(filter(None, (
@@ -1589,6 +1989,8 @@ class IPTVMovieService:
             row['evidence']['suggested_year'] = extract_year(interpretation['year'])
             parsed = interpreted_title_evidence(parsed, interpretation)
             row['evidence']['identity'] = parsed['bulk_identity']
+            if interpret_uncertain:
+                row['evidence']['search_hints'] = parsed['bulk_identity']['interpreted_aliases']
         row.update(category=category, classification_confidence=confidence)
         if category not in {'film', 'unclassified'}:
             return outcome('categorized')
@@ -1610,7 +2012,7 @@ class IPTVMovieService:
                 if valid and supplied.get('id') == provider_id:
                     candidate = supplied
                     row['evidence']['provider_id_validated'] = True
-            if (not candidate and category == 'film') or (automatic and candidate):
+            if (not candidate and (category == 'film' or category_needs_review)) or (automatic and candidate):
                 if automatic and not parsed.get('bulk_identity'):
                     parsed = interpreted_title_evidence(parsed, {})
                 aliases = list(dict.fromkeys([*parsed['aliases'], *hints]))
@@ -1624,6 +2026,8 @@ class IPTVMovieService:
                      'identity_conflict': item.get('identity_conflict', ''),
                      'rival_score': item.get('rival_score', item['match_score'])}
                     for item in decision['candidates']]
+                if category_needs_review:
+                    return outcome('review', 'Confirm the listing category before applying a film match.')
                 candidate = decision['accepted'] or (candidate if not candidates else None)
                 if candidate:
                     score = candidate.get('match_score', score)
@@ -1631,6 +2035,11 @@ class IPTVMovieService:
                     row['recommendation'] = 'no-match'
                     if decision.get('reason') == BULK_SEARCH_LIMIT_REASON:
                         row['evidence']['review_code'] = 'recovery_search_limited'
+                    if interpret_uncertain and not candidates:
+                        searched = list(dict.fromkeys(attempt['alias'] for attempt in attempts))
+                        reason = ('No TMDB candidates found for ' + ', '.join(searched) + '.' if searched else
+                                  'No usable title was available to search TMDB.')
+                        return outcome('unmatched', reason)
                     return (outcome('review', decision.get('reason') or 'TMDB candidates could not be independently verified.')
                             if decision['state'] == 'ambiguous' else outcome('unmatched', 'No verified TMDB candidate.'))
         except IPTVTMDBError as error:
@@ -1643,7 +2052,8 @@ class IPTVMovieService:
             if not any(item['candidate_id'] == candidate['id'] for item in recovery['candidates']):
                 recovery['candidates'].append(recovery_candidate_facts(candidate))
             facts = verify_recovery_candidate(recovery['provider'], recovery['candidates'], candidate['id'],
-                search_limited=recovery['search_limit_reached'], require_support=False)
+                search_limited=recovery['search_limit_reached'], require_support=False,
+                preserve_numbered_brackets=interpret_uncertain)
             if not facts['verified']:
                 row['evidence']['first_pass_verification'] = facts
                 row['evidence']['review_code'] = facts['reason']
@@ -1663,7 +2073,8 @@ class IPTVMovieService:
             return outcome('unmatched', 'No verified TMDB candidate.')
         return None
 
-    def apply_bulk_proposals(self, proposals, kind, generation, *, operation_id=None, stop_requested=None):
+    def apply_bulk_proposals(self, proposals, kind, generation, *, operation_id=None, stop_requested=None,
+                             enrichment_run_id=None):
         if not operation_id and not self.store.bulk_selection_current(generation):
             raise ValueError('The provider catalog changed. Start a new review.')
         report = {'applied': [], 'skipped': [], 'failed': [], 'locked': []}
@@ -1685,10 +2096,13 @@ class IPTVMovieService:
                     if operation_id else nullcontext(set()))
         with receipts as applied:
             if kind == 'classification':
-                return self._apply_bulk_classifications(proposals, generation, report, applied, operation_id, stop_requested)
-            return self._apply_bulk_matches(proposals, generation, report, applied, operation_id, stop_requested)
+                return self._apply_bulk_classifications(proposals, generation, report, applied, operation_id, stop_requested,
+                                                        enrichment_run_id)
+            return self._apply_bulk_matches(proposals, generation, report, applied, operation_id, stop_requested,
+                                            enrichment_run_id)
 
-    def _apply_bulk_classifications(self, proposals, generation, report, applied, operation_id, stop_requested):
+    def _apply_bulk_classifications(self, proposals, generation, report, applied, operation_id, stop_requested,
+                                    enrichment_run_id):
         outcomes = []
         halted = ''
         for row in proposals:
@@ -1711,7 +2125,7 @@ class IPTVMovieService:
                 try:
                     result = self.store.apply_classification_decisions([decision], preserve_manual_locks=True,
                         preserve_match_locks=True, stable_projection=True, expected_generation=generation,
-                        bulk_operation_id=operation_id, stop_requested=stop_requested)
+                        bulk_operation_id=operation_id, stop_requested=stop_requested, enrichment_run_id=enrichment_run_id)
                 except IPTVSelectionError as error:
                     halted = error.code
                     continue
@@ -1725,7 +2139,7 @@ class IPTVMovieService:
             outcomes.append((row, status, reason, False))
         return {**report, 'outcomes': outcomes, 'halted': halted}
 
-    def _apply_bulk_matches(self, proposals, generation, report, applied, operation_id, stop_requested):
+    def _apply_bulk_matches(self, proposals, generation, report, applied, operation_id, stop_requested, enrichment_run_id):
         client = None
         outcomes = []
         halted = ''
@@ -1751,7 +2165,7 @@ class IPTVMovieService:
                 automatic = row.get('bulk_automatic', False)
                 if automatic:
                     current = client.movie(tmdb_id)
-                    if (self._bulk_candidate_fingerprint(current) != row['candidate_fingerprint'] or
+                    if (self._bulk_candidate_fingerprint(current, web_research=bool(row['evidence'].get('web_research'))) != row['candidate_fingerprint'] or
                             not self._bulk_proof_current(client, current, row.get('tmdb_proof', {}))):
                         raise IPTVSelectionError('skipped', 'TMDB evidence changed after verification.')
                     movie = normalize_tmdb_movie(current)
@@ -1764,13 +2178,17 @@ class IPTVMovieService:
                     expected_generation=generation, preserve_match_lock=True, preserve_classification_lock=True,
                     stable_projection=True, bulk_operation_id=operation_id, stop_requested=stop_requested,
                     expected_source_revision=row.get('source_revision'), expected_match_revision=row.get('match_revision'),
-                    bulk_automatic=automatic)
+                    **({'review_revision': self._web_research_revision(row), 'research_review': True}
+                       if row['evidence'].get('web_research') else {}),
+                    bulk_automatic=automatic, enrichment_run_id=enrichment_run_id)
                 outcome = 'applied'
             except IPTVSelectionError as error:
-                if operation_id and error.code in ('iptv_selection_changed', 'bulk_apply_stopped'):
+                if operation_id and error.code in ('iptv_selection_changed', 'bulk_apply_stopped', 'maintenance_run_revoked'):
                     halted = error.code
                     continue
                 outcome, message = error.code if operation_id else 'failed', self.metadata_settings.redact(error)
+                if outcome == 'iptv_review_changed':
+                    outcome = 'skipped'
             except KeyError:
                 outcome, message = 'skipped', 'The source is no longer available.'
             except (ValueError, IPTVTMDBError, sqlite3.OperationalError) as error:
@@ -1886,7 +2304,7 @@ class IPTVMovieService:
         }
 
     def create_match_job(self, payload=None, *, ai_ranker=None, ai_title_hints=None, selection_snapshot=None, resume_job_id=None,
-                         on_created=lambda job_id: None, on_progress=None, ai_provenance=None):
+                         on_created=lambda job_id: None, on_progress=None, ai_provenance=None, evidence_reader=None):
         payload = payload if isinstance(payload, dict) else {}
         method = str(payload.get("method") or "tmdb").strip().lower()
         if method not in {"tmdb", "ai"}:
@@ -1894,7 +2312,7 @@ class IPTVMovieService:
         selection = selection_snapshot or self.store.resolve_selection(
             mode=payload.get("selection_mode") or "explicit",
             selected_keys=payload.get("selected_keys") or [], filters=payload.get("filters") or {},
-            page=payload.get("page", 1), page_size=payload.get("page_size", 50),
+            page=payload.get("page", 1), page_size=payload.get("page_size", 50), evidence_reader=evidence_reader,
         )
         if selection_snapshot and selection['catalog_generation'] != self.store.source_generation():
             raise ValueError('The provider catalog changed; create a new match preview')

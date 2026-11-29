@@ -48,6 +48,8 @@ ApplicationWindow {
         if (sidePanelMode === "playlist") playlistContent.resetForOpening()
     }
     property var settingsActions: [
+        { section: "CLOCK", title: "Clock size", action: "clock_size", value: ({small: "Small", medium: "Medium", large: "Large"})[playerBridge.clockSize] },
+        { section: "CLOCK", title: "Clock format", action: "clock_format", value: nowPlayingClock.resolvedFormat + "-hour" },
         { section: "PLAYBACK", title: "Autoplay next file", action: "autoplay", value: playerBridge.autoplay ? "On" : "Off" },
         { section: "PLAYBACK", title: "Back 10 seconds", action: "seek_backward" },
         { section: "PLAYBACK", title: "Forward 10 seconds", action: "seek_forward" },
@@ -287,6 +289,12 @@ ApplicationWindow {
 
     function runPlayerAction(action) {
         switch (action) {
+        case "clock_size": {
+            const sizes = ["small", "medium", "large"]
+            playerBridge.setClockSize(sizes[(sizes.indexOf(playerBridge.clockSize) + 1) % sizes.length])
+            break
+        }
+        case "clock_format": playerBridge.setClockFormat(nowPlayingClock.resolvedFormat === "12" ? "24" : "12"); break
         case "autoplay": playerBridge.setAutoplay(!playerBridge.autoplay); break
         case "always_on_top": root.setAlwaysOnTop(!root.alwaysOnTop); break
         case "seek_backward": mpv.seekRelative(-10); break
@@ -700,6 +708,12 @@ ApplicationWindow {
                 y: Math.max(0, (nowPlayingSummary.height - height) / 2)
                 spacing: 4
 
+                CpClock {
+                    id: nowPlayingClock
+                    objectName: "nowPlayingClock"
+                    sizePreset: playerBridge.clockSize
+                    timeFormat: playerBridge.clockFormat
+                }
                 Text {
                     text: playerBridge.title || "Cinema Paradiso"
                     color: PlayerTheme.textStrong
@@ -1239,6 +1253,7 @@ ApplicationWindow {
                                 highlighted: (modelData.action === "always_on_top" && root.alwaysOnTop)
                                              || (modelData.action === "autoplay" && playerBridge.autoplay)
                                 enabled: !playerBridge.switching && !playerBridge.resumeDecisionPending
+                                         && (modelData.section !== "CLOCK" || playerBridge.preferencesReady)
                                 onClicked: root.runPlayerAction(modelData.action)
                             }
                         }

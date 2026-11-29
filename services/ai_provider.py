@@ -6,7 +6,8 @@ import threading
 
 
 FEATURES = {'F1': 'Movie recommendations', 'F2': 'AI Control', 'F3': 'Movie Smart Match',
-            'F4': 'IPTV classification', 'F5': 'IPTV candidate matching', 'F6': 'YouTube movie search'}
+            'F4': 'IPTV classification', 'F5': 'IPTV candidate matching', 'F6': 'YouTube movie search',
+            'F7': 'Just find it AI'}
 CONFIG_KEYS = ('ai_provider', 'chatgpt', 'ai_config_generation')
 
 
@@ -168,6 +169,15 @@ class AIProviderService:
         if require_model and not model:
             raise AIProviderError('model_required', 409)
         return AISelection('chatgpt', config['generation'], account, model, 'connection', '1', '', 'connection')
+
+    def iptv_handoff_binding(self):
+        """Pin configuration at enrichment start, including when sign-in needs renewal."""
+        from .chatgpt_skills import IPTV_INTERPRETATION_PROTOCOL_HASH
+        config = self._config()
+        gpt = config['chatgpt']
+        return {'account_id': gpt['active_account_id'] if config['provider'] == 'chatgpt' else None,
+                'model': gpt['model'], 'config_generation': config['generation'],
+                'protocol_hash': IPTV_INTERPRETATION_PROTOCOL_HASH}
 
     def for_feature(self, parent, feature, *, domain_id=None):
         if not isinstance(parent, AISelection) or parent.provider != 'chatgpt' or feature not in FEATURES:

@@ -24,6 +24,9 @@ export async function fetchJson(url, options) {
     (String(url).startsWith('/api/iptv/providers') && !/\/(playback|history|test|selection)(\/|$|\?)/.test(String(url)))
   );
   if (changesCatalog && typeof window !== 'undefined') {
+    if (String(url).startsWith('/api/app-data/config')) {
+      window.dispatchEvent(new Event('cp-data-root-changed'));
+    }
     window.dispatchEvent(new Event('cp-iptv-catalog-changed'));
   }
   return data;

@@ -30,6 +30,7 @@ export const iptvApi = {
   }),
   testMetadata: () => fetchJson('/api/iptv/metadata/test', { method: 'POST' }),
   providers: () => fetchJson('/api/iptv/providers'),
+  selectedProvider: () => fetchJson('/api/iptv/providers/selection'),
   provider: (providerId) => fetchJson(providerPath(providerId)),
   createProvider: (payload) => fetchJson('/api/iptv/providers', {
     method: 'POST',
@@ -111,6 +112,9 @@ export const iptvApi = {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   }),
+  setAutomaticMaintenance: (providerId, enabled) => fetchJson(providerPath(providerId, '/movies/enrichment/automatic-maintenance'), {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled })
+  }),
   prioritizeMovies: (providerId, movieKeys) => fetchJson(providerPath(providerId, '/movies/prioritize'), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ movie_keys: movieKeys })
   }),
@@ -118,10 +122,12 @@ export const iptvApi = {
   movieSources: (providerId, movieKey) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/sources`)),
   movieLocalization: (providerId, movieKey, locale) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/localization/${encodeURIComponent(locale)}`)),
   movieMatchSearch: (providerId, movieKey, params = {}) => fetchJson(`${providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/match/search`)}?${queryString(params)}`),
-  setMovieMatch: (providerId, movieKey, tmdbId, expectedCategory, catalogGeneration) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/match`), {
+  movieMatchComparison: (providerId, movieKey, options) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/match/compare`), options),
+  setMovieMatch: (providerId, movieKey, tmdbId, expectedCategory, catalogGeneration, reviewRevision, expectedCandidate) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/match`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tmdb_id: tmdbId, expected_category: expectedCategory, catalog_generation: catalogGeneration })
+    body: JSON.stringify({ tmdb_id: tmdbId, expected_category: expectedCategory, catalog_generation: catalogGeneration,
+      review_revision: reviewRevision, expected_candidate: expectedCandidate })
   }),
   removeMovieMatch: (providerId, movieKey, reprocess = false) => fetchJson(`${providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/match`)}${reprocess ? '?reprocess=1' : ''}`, { method: 'DELETE' }),
   movieFavorite: (providerId, movieKey, favorite) => fetchJson(providerPath(providerId, `/movies/${encodeURIComponent(movieKey)}/favorite`), {
@@ -169,7 +175,7 @@ export const iptvApi = {
   }),
   stopPlayback: (providerId, token) => fetchJson(providerPath(providerId, `/playback/${encodeURIComponent(token)}`), { method: 'DELETE' }),
   history: (providerId, kind, itemId, payload) => fetchJson(providerPath(providerId, `/history/${encodeURIComponent(kind)}/${encodeURIComponent(itemId)}`), {
-    method: 'POST',
+    method: 'POST', keepalive: true,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   })

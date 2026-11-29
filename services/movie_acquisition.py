@@ -15,36 +15,46 @@ class MovieAcquisition:
     def __init__(self, ports):
         self.ports = ports
 
-    def search_movie(self, indexer_ids, movie, limit=100, categories='2000', timeout=30, deadline_seconds=None, *, enriched=False, accept_result=None, stop_after_first=False):
+    def search_movie(self, indexer_ids, movie, limit=100, categories='2000', timeout=30, deadline_seconds=None, *, enriched=False, accept_result=None, stop_after_first=False, require_complete=False):
         movie = dict(movie or {}) if enriched else self.ports._movie_with_source_title_aliases(movie)
         deadline_at = None
         if deadline_seconds:
             deadline_at = time.monotonic() + max(1, int(deadline_seconds))
         merged = []
         seen = set()
+        incomplete = False
         for query_item in self.ports._movie_release_query_plan(movie):
             query = query_item['query']
             if merged and query_item['kind'] == 'alias':
                 break
             query_timeout = self.ports._remaining_timeout(deadline_at, timeout)
             if query_timeout <= 0:
+                incomplete = True
                 break
             try:
                 results = self.ports._prowlarr_search(indexer_ids=indexer_ids, query=query, limit=limit, categories=categories, timeout=query_timeout)
             except Exception as error:
                 if self.ports._is_timeout_error(error):
+                    incomplete = True
                     continue
                 raise
             result_deadline = deadline_at or (time.monotonic() + query_timeout)
             for result in results:
+                if accept_result is not None and not accept_result(result):
+                    continue
                 identity_timeout = self.ports._remaining_timeout(result_deadline, query_timeout)
-                if identity_timeout <= 0:
-                    break
-                if not self.ports._prowlarr_result_matches_movie(result, movie, identity_timeout=identity_timeout):
+                # Resolve YTS identity before descriptive matching: a translated
+                # title cannot turn an unreadable identity query into a miss.
+                identity_matches = self.ports._yts_result_matches_movie_identity(
+                    result, movie, timeout=max(0, identity_timeout), require_verification=require_complete)
+                if not identity_matches:
+                    if require_complete and not result.get('source_imdb_id'):
+                        incomplete = True
                     continue
-                if not self.ports._yts_result_matches_movie_identity(result, movie, timeout=identity_timeout):
-                    continue
-                if accept_result is not None and (not accept_result(result)):
+                # The shared reader has already spent this result's read budget.
+                # Cache-only matching preserves manual title/year fallback and
+                # a confirmed identity returned in the final fraction of a second.
+                if not self.ports._prowlarr_result_matches_movie(result, movie, identity_timeout=0):
                     continue
                 key = self.ports._prowlarr_result_key(result)
                 if key in seen:
@@ -55,6 +65,8 @@ class MovieAcquisition:
                     return merged
                 if len(merged) >= limit:
                     return merged
+        if require_complete and incomplete and not merged:
+            raise TimeoutError('Movie release check did not finish; retry on the next scan')
         return merged
 
     def variants(self, results):
@@ -136,13 +148,19 @@ class MovieAcquisition:
         rss_matches = 0
         prowlarr_searches = 0
         failed_searches = 0
+        rss_rows = []
+        rss_incomplete = set()
         trusted_yts = any((self.ports._is_yts_indexer_name(indexer.get('name')) for indexer in context.get('indexers', [])))
         if pending and trusted_yts:
             rss_rows = self.ports._fetch_yts_rss_latest(limit=100, timeout=self.ports.FOLLOWED_RELEASE_RSS_TIMEOUT_SECONDS)
             identity_deadline_at = time.monotonic() + self.ports.FOLLOWED_RELEASE_RSS_TIMEOUT_SECONDS
             unmatched = []
             for item in pending:
-                release = self.ports._followed_rss_release(item, rss_rows, identity_deadline_at=identity_deadline_at)
+                try:
+                    release = self.ports._followed_rss_release(item, rss_rows, identity_deadline_at=identity_deadline_at)
+                except TimeoutError:
+                    rss_incomplete.add(self.ports._movie_imdb_id(item))
+                    release = None
                 if not release:
                     unmatched.append(item)
                     continue
@@ -168,6 +186,16 @@ class MovieAcquisition:
                         result = future.result()
                     except Exception:
                         result = {'searched': False, 'release': None}
+                    if (result.get('searched') and not result.get('release')
+                            and self.ports._movie_imdb_id(item) in rss_incomplete):
+                        # Search may have resolved the RSS page while probing.
+                        # Recheck cached identity only; never erase an unresolved
+                        # observed HD release with an otherwise empty search.
+                        try:
+                            release = self.ports._followed_rss_release(item, rss_rows, identity_deadline_at=0)
+                            result = {'searched': True, 'release': release}
+                        except TimeoutError:
+                            result = {'searched': False, 'release': None}
                     if not result.get('searched'):
                         scan_updates.append(self.ports._followed_scan_update(item, self.ports._followed_release_failure_patch(now)))
                         failed_searches += 1

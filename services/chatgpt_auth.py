@@ -3,6 +3,7 @@ import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import secrets
 import threading
 import time
@@ -61,12 +62,13 @@ class OpenAIIdentityVerifier:
 
 class ChatGPTAuth:
     def __init__(self, credentials, *, http=None, browser_open=webbrowser.open, clock=time.time,
-                 on_disconnect=lambda account_id: None):
+                 on_disconnect=lambda account_id, reason: None, on_reconnect=lambda account_id: None):
         self.credentials = credentials
         self.http = http or PublicOpenAIHTTP()
         self.browser_open = browser_open
         self.clock = clock
         self.on_disconnect = on_disconnect
+        self.on_reconnect = on_reconnect
         self.verifier = OpenAIIdentityVerifier(self.http)
         self._attempts = {}
         self._lock = threading.RLock()
@@ -225,7 +227,14 @@ class ChatGPTAuth:
             with self._lock:
                 for key in ('previous', 'verifier', 'nonce', 'oauth_state'):
                     a.pop(key, None)
-        return self.status(attempt_id)
+        result = self.status(attempt_id)
+        if result['state'] == 'complete' and result['plan_enabled'] and previous and previous.get('subject'):
+            try:
+                self.on_reconnect(result['account_id'])
+            except Exception:
+                # Sign-in is already committed. Pending durable work can be reconciled again.
+                logging.getLogger(__name__).exception('Could not reconcile IPTV jobs after ChatGPT reconnect')
+        return result
 
     def access_token(self, account_id):
         with self.credentials.refresh_lock(account_id):
@@ -265,6 +274,7 @@ class ChatGPTAuth:
             except ChatGPTError as error:
                 if error.code in ('invalid_grant', 'invalid_token', 'account_identity_mismatch'):
                     self._clear_tokens(account_id, record, error.code)
+                    self.on_disconnect(account_id, error.code)
                 raise
             except (ValueError, KeyError, TypeError):
                 raise ChatGPTError('invalid_token_response') from None
@@ -275,7 +285,6 @@ class ChatGPTAuth:
             updated.pop(key, None)
         updated.update(disconnected_reason=reason, revoking=False)
         self.credentials.replace(account_id, updated)
-        self.on_disconnect(account_id)
 
     def sign_out(self, account_id):
         confirmed = False
@@ -288,7 +297,7 @@ class ChatGPTAuth:
             try:
                 # Persist the barrier before any remote I/O so other processes stop.
                 self.credentials.replace(account_id, {**record, 'revoking': True})
-                self.on_disconnect(account_id)
+                self.on_disconnect(account_id, 'signed_out')
                 if record.get('refresh_token'):
                     endpoint = self.verifier.metadata().get('revocation_endpoint')
                     if endpoint != ISSUER + '/api/accounts/oauth/revoke':

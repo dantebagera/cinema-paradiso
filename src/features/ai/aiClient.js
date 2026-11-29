@@ -20,6 +20,10 @@ export const aiJson = (url, body, method = 'POST') => fetchJson(url, {
 
 export const jobStorageKey = (feature, account, provider = '') => `cp-ai-job:${feature}:${account || 'none'}:${provider}`;
 export const jobIsRunning = job => ['queued', 'running'].includes(job?.state);
+export const handoffWillRetry = reason => ['chatgpt_reconnect', 'bulk_job_already_active', 'bulk_apply_active',
+  'iptv_projection_in_progress'].includes(reason);
+export const bulkJobActive = job => jobIsRunning(job) || ['paused', 'paused_budget', 'interrupted'].includes(job?.state) ||
+  ['running', 'stopping', 'interrupted'].includes(job?.bulk?.apply?.state);
 export const jobCanContinue = job => ['paused_budget', 'partial', 'failed', 'interrupted'].includes(job?.state);
 
 export function openAIReview(surface, target = null, prompt = '') {

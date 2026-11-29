@@ -44,6 +44,38 @@ def extract_year(value):
 _year = extract_year
 
 
+def proposal_candidates(row):
+    """Usable named TMDB identities in saved native, bulk and recovery evidence."""
+    evidence = row.get('evidence')
+    if not isinstance(evidence, dict):
+        return []
+    found = {}
+    sources = [evidence.get('candidate'), evidence.get('candidates')]
+    for key in ('fallback_search', 'recovery'):
+        nested = evidence.get(key)
+        if isinstance(nested, dict):
+            sources.append(nested.get('candidates'))
+            if key == 'recovery' and isinstance(nested.get('input'), dict):
+                sources.append(nested['input'].get('candidates'))
+    for group in sources:
+        for candidate in group if isinstance(group, list) else [group]:
+            if not isinstance(candidate, dict):
+                continue
+            identity = candidate.get('tmdb_id') or candidate.get('candidate_id')
+            if not identity and candidate is evidence.get('candidate'):
+                identity = row.get('candidate_tmdb_id')
+            if isinstance(identity, str) and identity.isascii() and identity.isdigit() and len(identity) <= 10:
+                identity = int(identity)
+            title = candidate.get('title') or candidate.get('original_title')
+            if type(identity) is not int or not 0 < identity <= 2147483647 or not isinstance(title, str) or not title.strip():
+                continue
+            reason = candidate.get('identity_conflict') or row.get('review_reason') or ''
+            found.setdefault(identity, {'tmdb_id': identity, 'title': title.strip(),
+                'year': extract_year(candidate.get('year') or candidate.get('release_date')),
+                'reason': reason if isinstance(reason, str) else ''})
+    return list(found.values())
+
+
 _YEAR_RE = re.compile(r"\b(19\d{2}|20\d{2}|21\d{2})\b")
 _PARENTHESIZED_YEAR_RE = re.compile(r"\(\s*(19\d{2}|20\d{2}|21\d{2})\s*\)")
 _ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
@@ -125,12 +157,15 @@ def provider_release_evidence(raw, explicit_year=0):
     return explicit, parenthesized_year, parenthesized
 
 
-def parse_provider_title(value, explicit_year=0, *, playlist_name=""):
+def parse_provider_title(value, explicit_year=0, *, playlist_name="", preserve_numbered_brackets=False):
     raw = unicodedata.normalize("NFKC", _text(value))
     explicit, parenthesized_year, parenthesized = provider_release_evidence(raw, explicit_year)
     year = explicit or parenthesized_year
     year_source = "explicit" if explicit else "parenthesized-title" if parenthesized_year else ""
-    text = re.sub(r"\[[^\]]*\]", " ", raw)
+    if preserve_numbered_brackets:
+        text = re.sub(r"\[([^\]]*)\]", lambda m: ' ' + m[1] + ' ' if _title_numbers(_clean_alias(m[1])) else ' ', raw)
+    else:
+        text = re.sub(r"\[[^\]]*\]", " ", raw)
     text = re.sub(r"\(\s*(?:19\d{2}|20\d{2}|21\d{2})\s*\)", " ", text)
     text = re.sub(r"\(\s*(?:مدبلج|مترجم|dubbed|subbed|translated)\s*\)", " ", text, flags=re.I)
     if year:
@@ -182,11 +217,23 @@ def clean_provider_title(value, explicit_year=0):
     return parse_provider_title(value, explicit_year).get("primary_alias", "")
 
 
-def combine_provider_title_evidence(raw_title, raw_year=0, detail_title="", detail_year=0, *, playlist_name=""):
+def interpretation_variant_title(value):
+    """Only discard technical quality markers. Even bracketed installment numbers matter here."""
+    text = unicodedata.normalize('NFKC', _text(value)).casefold()
+    quality = r'(?:4k|8k|uhd|fhd|hd|sd|2160p|1080[pi]|720p|480p)'
+    text = re.sub(rf'[\[(]\s*{quality}\s*[\])]', ' ', text)
+    text = re.sub(rf'(?:[\s|–—-]+{quality})+(?=(?:\s*\(\s*(?:19|20|21)\d\d\s*\))*\s*$)', '', text)
+    text = re.sub(rf'^{quality}\s*[|–—-]\s*', '', text)
+    return ' '.join(text.split()).strip(' |–—-')
+
+
+def combine_provider_title_evidence(raw_title, raw_year=0, detail_title="", detail_year=0, *, playlist_name="",
+                                    preserve_numbered_brackets=False):
     """Combine distinct raw/detail facts while preferring an explicit raw year."""
 
-    raw = parse_provider_title(raw_title, raw_year, playlist_name=playlist_name)
-    detail = parse_provider_title(detail_title, detail_year, playlist_name=playlist_name)
+    options = dict(playlist_name=playlist_name, preserve_numbered_brackets=preserve_numbered_brackets)
+    raw = parse_provider_title(raw_title, raw_year, **options)
+    detail = parse_provider_title(detail_title, detail_year, **options)
     year = (
         int(raw.get("year") or 0)
         or int(detail.get("year") or 0)
@@ -211,6 +258,7 @@ def combine_provider_title_evidence(raw_title, raw_year=0, detail_title="", deta
         "raw_evidence": raw,
         "detail_evidence": detail,
         "parser_version": PARSER_VERSION,
+        **({'preserve_numbered_brackets': True} if preserve_numbered_brackets else {}),
     }
 
 
@@ -240,7 +288,8 @@ def interpreted_title_evidence(provider, interpretation):
     """Use a structured bulk interpretation without discarding provider facts."""
     interpreted_year = extract_year(interpretation.get("year"))
     titles = [interpretation.get("title"), *(interpretation.get("aliases") or [])]
-    hints = [parse_provider_title(title, interpreted_year) for title in titles if title]
+    hints = [parse_provider_title(title, interpreted_year, preserve_numbered_brackets=provider.get(
+        'preserve_numbered_brackets', False)) for title in titles if title]
     latin = list(dict.fromkeys([alias for hint in hints for alias in hint['latin_aliases']] + provider['latin_aliases']))
     arabic = list(dict.fromkeys([alias for hint in hints for alias in hint['arabic_aliases']] + provider['arabic_aliases']))
     aliases = list(dict.fromkeys([alias for hint in hints for alias in hint['aliases']] + provider['aliases']))
@@ -372,10 +421,12 @@ def _plot_overlap(left, right):
     return len(source & target) >= max(4, len(source | target) * .18)
 
 
-def verify_recovery_candidate(provider, candidates, candidate_id, *, search_limited=False, require_support=True):
+def verify_recovery_candidate(provider, candidates, candidate_id, *, search_limited=False, require_support=True,
+                              preserve_numbered_brackets=False):
     """Check a TMDB nomination against listing and detail facts, without model confidence."""
-    original = parse_provider_title(provider['title'], provider['year'], playlist_name=provider['playlist'])
-    detail = parse_provider_title(provider['detail_title'], provider['detail_year'], playlist_name=provider['playlist'])
+    options = dict(playlist_name=provider['playlist'], preserve_numbered_brackets=preserve_numbered_brackets)
+    original = parse_provider_title(provider['title'], provider['year'], **options)
+    detail = parse_provider_title(provider['detail_title'], provider['detail_year'], **options)
     raw_names = {_recovery_title(alias) for alias in original['aliases']} - {''}
     detail_names = {_recovery_title(alias) for alias in detail['aliases']} - {''}
     runtime = _recovery_runtime(provider['duration'])
@@ -459,6 +510,136 @@ def verify_recovery_candidate(provider, candidates, candidate_id, *, search_limi
               and candidate['overview'] and provider['plot']))):
         return result('recovery_insufficient_identity_evidence')
     return result()
+
+
+def _cited_title_aliases(parsed, official_names, source_titles, homepage):
+    """A grounded film-reference page must actually name both sides of an external alias."""
+    bridges = set()
+    corroborating_sites = {}
+    studio_site = urllib.parse.urlsplit(homepage or '').hostname
+    for url, title in source_titles.items():
+        hostname = urllib.parse.urlsplit(url).hostname or ''
+        if not hostname or hostname == 'themoviedb.org' or hostname.endswith('.themoviedb.org'):
+            continue
+        # Film reference headings often list a localized name, a translation
+        # and a release year. A news headline mentioning both films is weaker.
+        names = {_clean_alias(part) for part in re.split(r'[|()\[\]/–—]|\s+-\s+', title)}
+        if not names.intersection(official_names):
+            continue
+        aliases = names.intersection(parsed['aliases'])
+        if hostname == studio_site or any(hostname == site or hostname.endswith('.' + site) for site in
+                   ('elcinema.com', 'imdb.com', 'bfi.org.uk', 'afi.com', 'festival-cannes.com',
+                    'berlinale.de', 'unifrance.org', 'allmovie.com', 'filmaffinity.com')):
+            bridges.update(aliases)
+        else:
+            # Count distinct publishers conservatively. Subdomains of the same
+            # site cannot corroborate one another, including www and press.
+            site = '.'.join(hostname.split('.')[-2:])
+            for alias in aliases:
+                corroborating_sites.setdefault(alias, set()).add(site)
+    bridges.update(alias for alias, sites in corroborating_sites.items() if len(sites) >= 2)
+    return bridges
+
+
+def web_research_film_record(movie, identity):
+    if movie.get('id') != identity or not movie.get('title') or movie.get('media_type', 'movie') != 'movie':
+        return False
+    keywords = (movie.get('keywords') or {}).get('keywords') or []
+    return not any(_clean_alias(item.get('name')) in ('concert film', 'live concert')
+                   for item in keywords if isinstance(item, dict))
+
+
+def web_research_movie_evidence(client, provider, parsed, research):
+    """Verify externally nominated IDs and search both naming traditions for competing films."""
+    from .chatgpt_search_sources import is_tmdb_movie_page
+    # Source titles come from the hosted search's citation metadata. Free-form
+    # response prose is retained for the reader and never substitutes for facts.
+    sources = {row['url']: row.get('title') or '' for row in research['sources']
+               if isinstance(row, dict) and isinstance(row.get('url'), str)}
+    direct, bridges = {}, {}
+    for item in research['candidates'][:5]:
+        if not isinstance(item, dict):
+            continue
+        identity = item.get('tmdb_id')
+        urls = [url for url in (item.get('urls') or []) if isinstance(url, str) and url in sources]
+        if (type(identity) is not int or not 0 < identity <= 2147483647 or not item.get('fact')
+                or not any(is_tmdb_movie_page(url, identity) for url in urls)):
+            continue
+        try:
+            movie = client.movie(identity)
+            if not web_research_film_record(movie, identity):
+                continue
+            if parsed['arabic_aliases']:
+                try:
+                    localized = client.movie(identity, language='ar-SA')
+                except IPTVTMDBError as error:
+                    if error.status != 404:
+                        raise
+                    localized = {}
+                if localized.get('id') == identity:
+                    movie = dict(movie, localized_titles=list(dict.fromkeys(
+                        value for value in (localized.get('title'), localized.get('original_title')) if value)))
+        except IPTVTMDBError as error:
+            if error.status != 404:
+                raise
+            continue
+        official = candidate_title_aliases(movie)
+        if (clean_provider_title(item.get('title')) not in official or
+                item.get('year') is not None and item['year'] != extract_year(movie.get('release_date'))):
+            continue
+        direct[identity] = movie
+        aliases = _cited_title_aliases(parsed, official, {url: sources[url] for url in urls}, movie.get('homepage'))
+        if aliases:
+            for name in official:
+                bridges.setdefault(name, set()).update(aliases)
+
+    if not direct:
+        return [], []
+    names = list(dict.fromkeys(clean_provider_title(movie['title']) for movie in direct.values()))
+    parsed = interpreted_title_evidence(parsed, {'aliases': names})
+    searched, _ = bounded_search_candidates(client, parsed, search_aliases=[*names, *parsed['aliases']],
+                                             strict_bounds=True, skip_missing_details=True)
+    limited = any(row.get('bulk_search_limited') or not row.get('candidate_hydrated')
+                  and recovery_rival_plausible(parsed, row) for row in searched)
+    catalog = dict(direct)
+    for row in searched:
+        if row.get('candidate_hydrated') and web_research_film_record(row, row['id']):
+            catalog.setdefault(row['id'], row)
+    for rejected in research.get('prior', {}).get('rejected_candidates', []):
+        identity = rejected['tmdb_id']
+        if identity in catalog or clean_provider_title(rejected['title']) not in parsed['aliases']:
+            continue
+        try:
+            movie = client.movie(identity)
+        except IPTVTMDBError as error:
+            if error.status != 404:
+                raise
+            continue
+        if web_research_film_record(movie, identity):
+            catalog[identity] = movie
+    facts = []
+    provider_years = {year for item in (parsed['raw_evidence'], parsed['detail_evidence'])
+                      for year in [item['explicit_year'], *item['title_years']] if year}
+    for movie in catalog.values():
+        candidate = recovery_candidate_facts(movie)
+        for name in candidate_title_aliases(movie):
+            candidate['aliases'].extend(sorted(bridges.get(name, ())))
+        facts.append(candidate)
+    options, verification = [], []
+    for movie in catalog.values():
+        identity = movie['id']
+        result = verify_recovery_candidate(provider, facts, identity, search_limited=False, require_support=False,
+                                           preserve_numbered_brackets=True)
+        reason = result['reason']
+        if len(provider_years) > 1 and max(provider_years) - min(provider_years) > 1:
+            reason = 'recovery_conflicting_provider_metadata'
+        if reason in ('recovery_competing_identities', 'recovery_insufficient_identity_evidence', ''):
+            options.append(movie)
+        if identity in direct:
+            if limited and not reason:
+                reason = 'recovery_search_limited'
+            verification.append({'tmdb_id': identity, 'verified': not reason, 'reason': reason})
+    return options, verification
 
 
 def _supported_cleaned_title(source, name):

@@ -1,10 +1,13 @@
+import hashlib
 import json
+import math
+import urllib.parse
 import re
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 
@@ -30,12 +33,25 @@ def _number(value):
         return None
 
 
+def image_cache_key(url):
+    if not isinstance(url, str) or not url:
+        return ""
+    try:
+        suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+    except ValueError:
+        return ""
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+        suffix = ".img"
+    return hashlib.sha256(url.encode("utf-8")).hexdigest() + suffix
+
+
 class IPTVStore:
-    def __init__(self, database_path):
+    def __init__(self, database_path, legacy_account=''):
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._initialize()
+        self.legacy_account = legacy_account
+        self._initialize(legacy_account)
 
     def _connect(self):
         connection = sqlite3.connect(self.database_path, timeout=30)
@@ -53,7 +69,7 @@ class IPTVStore:
         finally:
             connection.close()
 
-    def _initialize(self):
+    def _initialize(self, legacy_account):
         with self._connection() as connection:
             connection.executescript(
                 """
@@ -121,6 +137,18 @@ class IPTVStore:
                     FOREIGN KEY (list_id) REFERENCES iptv_lists(list_id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_iptv_list_items_order ON iptv_list_items(list_id, position);
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(watch_history)")}
+            migrate = columns and "account_key" not in columns
+            if migrate:
+                connection.execute("ALTER TABLE watch_history RENAME TO previous_watch_history")
+            connection.execute("""
                 CREATE TABLE IF NOT EXISTS watch_history (
                     kind TEXT NOT NULL,
                     item_id TEXT NOT NULL,
@@ -128,14 +156,29 @@ class IPTVStore:
                     duration_seconds REAL NOT NULL DEFAULT 0,
                     completed INTEGER NOT NULL DEFAULT 0,
                     last_watched REAL NOT NULL,
-                    PRIMARY KEY (kind, item_id)
+                    account_key TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    activity_id TEXT NOT NULL DEFAULT '',
+                    sequence INTEGER NOT NULL DEFAULT -1,
+                    measured INTEGER NOT NULL DEFAULT 0,
+                    seekable INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    snapshot TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (account_key, kind, item_id, parent_id)
                 );
-                CREATE TABLE IF NOT EXISTS meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                """
-            )
+            """)
+            if columns and not migrate and "activity_id" not in columns:
+                connection.execute("ALTER TABLE watch_history ADD COLUMN activity_id TEXT NOT NULL DEFAULT ''")
+                connection.execute("UPDATE watch_history SET activity_id=session_id WHERE measured=1")
+            if migrate:
+                connection.create_function("cp_image_key", 1, image_cache_key)
+                connection.execute("""INSERT INTO watch_history
+                    (kind,item_id,position_seconds,duration_seconds,completed,last_watched,account_key,snapshot)
+                    SELECT h.kind,h.item_id,h.position_seconds,h.duration_seconds,h.completed,h.last_watched,?,
+                           json_object('title',i.name,'extension',i.container_extension,'art_key',cp_image_key(i.image_url))
+                    FROM previous_watch_history h LEFT JOIN items i ON i.kind=h.kind AND i.item_id=h.item_id""", (legacy_account,))
+                connection.execute("DROP TABLE previous_watch_history")
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "favorites" in tables and "legacy_favorites" not in tables:
                 connection.execute("ALTER TABLE favorites RENAME TO legacy_favorites")
@@ -617,15 +660,40 @@ class IPTVStore:
             self.remove_list_item(provider_key, favorites_id, kind, item_id)
         return bool(favorite)
 
-    def update_history(self, kind, item_id, position_seconds=0, duration_seconds=0, completed=False):
+    def any_favorite(self, kind, item_ids, provider_key="default"):
+        if kind not in KINDS:
+            raise ValueError("Unsupported IPTV item kind")
+        ids = list(dict.fromkeys(str(item_id) for item_id in item_ids))
         with self._connection() as connection:
-            if not connection.execute("SELECT 1 FROM items WHERE kind=? AND item_id=?", (kind, str(item_id))).fetchone():
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                placeholders = ','.join('?' for _ in batch)
+                if connection.execute(
+                    f"""SELECT 1 FROM iptv_list_items i JOIN iptv_lists l USING(list_id)
+                        WHERE l.provider_key=? AND l.system_type='favorites' AND i.kind=?
+                          AND i.item_id IN ({placeholders}) LIMIT 1""",
+                    (self._provider_key(provider_key), kind, *batch),
+                ).fetchone():
+                    return True
+        return False
+
+    def update_history(self, kind, item_id, position_seconds=0, duration_seconds=0, completed=False, account_key=""):
+        # Legacy Recent writers cannot overwrite a measured playback session.
+        with self._connection() as connection:
+            item = connection.execute("SELECT name,container_extension,image_url FROM items WHERE kind=? AND item_id=?",
+                                      (kind, str(item_id))).fetchone()
+            if not item:
                 raise KeyError("IPTV item was not found")
+            snapshot = {"title": item["name"], "extension": item["container_extension"], "art_key": image_cache_key(item["image_url"])}
             connection.execute(
-                """INSERT OR REPLACE INTO watch_history(
-                    kind, item_id, position_seconds, duration_seconds, completed, last_watched
-                ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (kind, str(item_id), max(0, float(position_seconds or 0)), max(0, float(duration_seconds or 0)), int(bool(completed)), time.time()),
+                """INSERT INTO watch_history(
+                    kind, item_id, position_seconds, duration_seconds, completed, last_watched, account_key, snapshot
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account_key,kind,item_id,parent_id)
+                DO UPDATE SET position_seconds=excluded.position_seconds,duration_seconds=excluded.duration_seconds,
+                    completed=excluded.completed,last_watched=excluded.last_watched,snapshot=excluded.snapshot
+                WHERE watch_history.measured=0 AND watch_history.session_id='' AND watch_history.hidden=0""",
+                (kind, str(item_id), max(0, float(position_seconds or 0)), max(0, float(duration_seconds or 0)),
+                 int(bool(completed)), time.time(), account_key or self.legacy_account, json.dumps(snapshot)),
             )
 
     def recent(self, limit=12, provider_key="default"):
@@ -635,8 +703,117 @@ class IPTVStore:
                 """SELECT i.*,
                           EXISTS(SELECT 1 FROM iptv_list_items fi WHERE fi.list_id=? AND fi.kind=i.kind AND fi.item_id=i.item_id) AS favorite,
                           h.position_seconds, h.duration_seconds, h.completed, h.last_watched
-                   FROM watch_history h JOIN items i ON i.kind=h.kind AND i.item_id=h.item_id
-                   ORDER BY h.last_watched DESC LIMIT ?""",
-                (favorites_id, min(50, max(1, int(limit)))),
+                   FROM (
+                       SELECT *,ROW_NUMBER() OVER (PARTITION BY
+                           CASE WHEN kind='episode' THEN 'series' ELSE kind END,
+                           CASE WHEN kind='episode' THEN parent_id ELSE item_id END
+                           ORDER BY last_watched DESC,item_id) AS ranking
+                       FROM watch_history WHERE account_key IN ('',?) AND last_watched>0
+                   ) h JOIN items i ON i.kind=CASE WHEN h.kind='episode' THEN 'series' ELSE h.kind END
+                       AND i.item_id=CASE WHEN h.kind='episode' THEN h.parent_id ELSE h.item_id END
+                   WHERE h.ranking=1 ORDER BY h.last_watched DESC LIMIT ?""",
+                (favorites_id, provider_key, min(50, max(1, int(limit)))),
             ).fetchall()
         return [self._public_item(row) for row in rows]
+
+    def begin_playback(self, account, kind, item_id, parent, session):
+        """Reserve this exact target before any network I/O. Failed starts keep its checkpoint."""
+        key = (account, kind, str(item_id), parent)
+        with self._connection() as connection:
+            connection.execute("""INSERT INTO watch_history(account_key,kind,item_id,parent_id,session_id,last_watched)
+                VALUES(?,?,?,?,?,0) ON CONFLICT(account_key,kind,item_id,parent_id) DO UPDATE
+                SET session_id=excluded.session_id,sequence=-1""", (*key, session))
+            row = connection.execute("""SELECT position_seconds,snapshot FROM watch_history
+                WHERE account_key=? AND kind=? AND item_id=? AND parent_id=?""", key).fetchone()
+        return row[0], json.loads(row[1])
+
+    def record_playback(self, account, kind, item_id, parent, session, sequence, event,
+                        position, *, duration, seekable, snapshot):
+        if type(sequence) is not int or sequence < 1 or event not in {
+                "playing", "pause", "seeked", "checkpoint", "close", "ended"}:
+            raise ValueError("Invalid playback report")
+        if type(position) not in (int, float) or not math.isfinite(position) or position < 0:
+            raise ValueError("Invalid media time")
+        if duration and position > duration + 2 and kind != "live":
+            raise ValueError("Media time is outside the original asset")
+        if kind == "live":
+            if event != "playing":
+                return False
+            duration = position = 0
+            seekable = False
+        completed = kind != "live" and (event == "ended" or (duration > 0 and position / duration > 0.92))
+        with self._connection() as connection:
+            return bool(connection.execute("""UPDATE watch_history SET position_seconds=?,duration_seconds=?,
+                   completed=?,last_watched=?,snapshot=?,sequence=?,measured=1,seekable=?,hidden=0,activity_id=session_id
+                WHERE account_key=? AND kind=? AND item_id=? AND parent_id=? AND session_id=? AND sequence<?
+                  AND (kind<>'live' OR sequence=-1)""",
+                (position, duration, int(completed), time.time(), json.dumps(snapshot), sequence,
+                 int(seekable), account, kind, str(item_id), parent, session, sequence)).rowcount)
+
+    def hide_home(self, account, kind, item_id, parent, revision=None, generation=None):
+        with self._connection() as connection:
+            # A newer reserved session can qualify on actual playback. A write from the
+            # removed activity cannot bring the card back, even if it arrives after Remove.
+            return bool(connection.execute("""UPDATE watch_history SET hidden=1,
+                session_id=CASE WHEN session_id=activity_id THEN '' ELSE session_id END
+                WHERE account_key IN (?,'') AND kind=? AND item_id=? AND parent_id=?
+                    AND (? IS NULL OR activity_id=?)
+                    AND (activity_id<>'' OR ? IS NULL OR last_watched<=?)""",
+                (account, kind, str(item_id), parent, generation, generation, revision, revision)).rowcount)
+
+    @staticmethod
+    def home_history(database, account, provider, name):
+        # Home can open a provider before its first service construction/migration.
+        with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as con:
+            con.row_factory = sqlite3.Row
+            con.execute("BEGIN")
+            modern = any(row[1] == "account_key" for row in con.execute("PRAGMA table_info(watch_history)"))
+            history = "watch_history" if modern else """(SELECT *,'' parent_id,0 measured,0 seekable,
+                0 hidden,'{}' snapshot,'' account_key,'' activity_id FROM watch_history)"""
+            legacy_shadow = """AND NOT (h.account_key='' AND EXISTS (
+                SELECT 1 FROM watch_history m WHERE m.account_key=? AND m.kind=h.kind AND m.item_id=h.item_id
+                AND m.parent_id=h.parent_id AND (m.measured=1 OR m.hidden=1)))""" if modern else ""
+            rows = con.execute(f"""SELECT h.*,i.name,i.container_extension,i.image_url,i.item_id present
+                FROM {history} h LEFT JOIN items i
+                    ON h.account_key IN ('',?) AND i.kind=CASE WHEN h.kind='episode' THEN 'series' ELSE h.kind END
+                    AND i.item_id=CASE WHEN h.kind='episode' THEN h.parent_id ELSE h.item_id END
+                WHERE h.kind IN ('movie','episode','live') AND h.last_watched>0
+                    AND h.hidden=0 AND (h.measured=0 OR h.completed=0) AND (h.kind<>'live' OR h.measured=1)
+                {legacy_shadow} ORDER BY h.last_watched DESC,h.kind,h.item_id""",
+                (account, account) if modern else (account,)).fetchall()
+        result = []
+        for row in rows:
+            snapshot = json.loads(row["snapshot"])
+            kind = row["kind"]
+            item = row["item_id"]
+            parent = row["parent_id"]
+            catalog_kind, catalog_id = ("series", parent) if kind == "episode" else (kind, item)
+            source = {
+                "type": "iptv", "revision": row["last_watched"], "generation": row["activity_id"], "provider_id": provider,
+                "account_key": row["account_key"] or account, "kind": kind, "item_id": item,
+                "parent_id": parent, "extension": snapshot.get("extension") or row["container_extension"] or "",
+            }
+            for field in ("season_number", "episode_number", "epg_channel_id"):
+                if field in snapshot:
+                    source[field] = snapshot[field]
+            can_resume = bool(row["seekable"] and row["position_seconds"] > 0 and kind != "live")
+            action = "resume" if can_resume else "live" if kind == "live" else "reopen"
+            poster = f"/api/iptv/providers/{provider}/image/{catalog_kind}/{urllib.parse.quote(catalog_id, safe='')}"
+            cached_art = snapshot.get("art_key") or ""
+            image = ""
+            if re.fullmatch(r"[0-9a-f]{64}\.(?:jpeg|jpg|png|webp|img)", cached_art) and (
+                    Path(database).parent / "images" / cached_art).is_file():
+                image = f"/api/iptv/providers/{provider}/history/image/{cached_art}"
+            elif row["image_url"]:
+                image = poster
+            result.append({
+                "source": source, "title": snapshot.get("title") or row["name"] or item,
+                "provider_name": name, "episode_label": snapshot.get("episode_label", ""), "tmdb_id": snapshot.get("tmdb_id"),
+                "media_type": {"live": "channel", "movie": "movie", "episode": "tv"}[kind],
+                "poster_url": image,
+                "last_played_at": row["last_watched"], "action": action, "available": bool(row["present"]),
+                "position_ms": round(row["position_seconds"] * 1000) if can_resume else None,
+                "duration_ms": round(row["duration_seconds"] * 1000) if can_resume and row["duration_seconds"] > 0 else None,
+                "menu_actions": ["restart", "remove"] if can_resume else ["remove"],
+            })
+        return result

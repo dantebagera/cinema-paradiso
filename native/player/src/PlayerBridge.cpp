@@ -214,6 +214,25 @@ void PlayerBridge::setAutoplay(bool enabled)
     sendMessage(QStringLiteral("player.preferences"), {{QStringLiteral("autoplay"), enabled}});
 }
 
+void PlayerBridge::setClockSize(const QString &size)
+{
+    if (!m_loadAccepted) return;
+    if (size != QStringLiteral("small") && size != QStringLiteral("medium")
+        && size != QStringLiteral("large")) return;
+    m_clockSize = size;
+    emit preferencesChanged();
+    sendMessage(QStringLiteral("player.preferences"), {{QStringLiteral("clock_size"), size}});
+}
+
+void PlayerBridge::setClockFormat(const QString &format)
+{
+    if (!m_loadAccepted) return;
+    if (format != QStringLiteral("12") && format != QStringLiteral("24")) return;
+    m_clockFormat = format;
+    emit preferencesChanged();
+    sendMessage(QStringLiteral("player.preferences"), {{QStringLiteral("clock_format"), format}});
+}
+
 void PlayerBridge::requestSubtitleSearch()
 {
     if (m_loadAccepted) {
@@ -555,6 +574,8 @@ bool PlayerBridge::handleLoad(const QJsonObject &message)
     const QVariantMap preferences =
         message.value(QStringLiteral("preferences")).toObject().toVariantMap();
     m_autoplay = preferences.value(QStringLiteral("autoplay"), true).toBool();
+    m_clockSize = preferences.value(QStringLiteral("clock_size"), QStringLiteral("medium")).toString();
+    m_clockFormat = preferences.value(QStringLiteral("clock_format"), QStringLiteral("system")).toString();
     emit queueChanged();
     const QVariantMap requestedShortcuts =
         preferences.value(QStringLiteral("keyboard_shortcuts")).toMap();

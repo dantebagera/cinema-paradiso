@@ -56,6 +56,7 @@ qt_add_qml_module(cp-player
         qml/Main.qml
         qml/PlayerTheme.qml
         qml/CpButton.qml
+        qml/CpClock.qml
         qml/CpPlaylistContent.qml
         qml/CpRevealScrollBar.qml
         qml/CpScrollView.qml
@@ -149,7 +150,7 @@ if(CP_PLAYER_BUILD_TESTS)
     set(CP_UI_MODULE "${CP_UI_IMPORTS}/CinemaParadiso/Player")
     file(MAKE_DIRECTORY "${CP_UI_MODULE}")
     file(WRITE "${CP_UI_MODULE}/qmldir" "module CinemaParadiso.Player\nsingleton PlayerTheme 1.0 PlayerTheme.qml\n")
-    foreach(type CpButton CpPlaylistContent CpRevealScrollBar CpScrollView CpMenuPopup)
+    foreach(type CpButton CpClock CpPlaylistContent CpRevealScrollBar CpScrollView CpMenuPopup)
         configure_file("qml/${type}.qml" "${CP_UI_MODULE}/${type}.qml" COPYONLY)
         file(APPEND "${CP_UI_MODULE}/qmldir" "${type} 1.0 ${type}.qml\n")
     endforeach()

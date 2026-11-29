@@ -1,4 +1,5 @@
 import Button from '../../components/ui/Button.jsx';
+import SectionTabs, { SectionTab } from '../../components/ui/SectionTabs.jsx';
 import WorkspaceEmptyState from '../../components/WorkspaceEmptyState.jsx';
 import {
   AlertTriangle, ArrowRight, Bell, Download, HardDrive, Link as LinkIcon, Loader2,
@@ -32,6 +33,7 @@ export default memo(function HomeWorkspace(props) {
     onSelectMovie, onOpenHomeTrailer, onRetryHomeTrailers, onLoadMoreHomeTrailers, onRetryStats, onRetryHomeMovies,
     onPlay, onStream, streamingAvailable, streamingLabel, onFindTorrent, onTrailer, onFollow, userLists,
     onToggleSystemList, onEditPoster, onOpenFileDetails, continueWatching = [], onResumeWatching,
+    continueTab, onContinueTabChange, continueLoading, continueErrors, continueHasItems, onRetryContinueWatching, onChooseWatchingSource,
     onRestartWatching, onRemoveWatching, onViewWatchingCard, onOpenDiscoverPerson, onOpenDiscoverCollection, onOpenUserList, notify } = props;
   const [listEditorTarget, setListEditorTarget] = useState(null);
   const [sourceReview, setSourceReview] = useState(null);
@@ -163,7 +165,11 @@ export default memo(function HomeWorkspace(props) {
     {detailsFor('followed')}
     </div>
     <HomeTrailersPanel feed={homeTrailers} loading={loading.trailers} refreshing={loading.trailersRefreshing} loadingMore={loading.trailersMore} error={homeTrailersError} onOpenVideo={onOpenHomeTrailer} onRetry={onRetryHomeTrailers} onLoadMore={onLoadMoreHomeTrailers} />
-    {continueWatching.length > 0 && <ContinueWatchingRail items={continueWatching} onResume={onResumeWatching} onRestart={onRestartWatching} onRemove={onRemoveWatching} onViewCard={onViewWatchingCard} />}
+    {(continueHasItems || continueLoading || continueErrors?.length > 0 || continueWatching.length > 0) &&
+      <ContinueWatchingRail items={continueWatching} tab={continueTab} onTabChange={onContinueTabChange}
+        loading={continueLoading} errors={continueErrors} onRetry={onRetryContinueWatching}
+        onResume={onResumeWatching} onRestart={onRestartWatching} onRemove={onRemoveWatching}
+        onViewCard={onViewWatchingCard} onChooseSource={onChooseWatchingSource} />}
     <div className="home-poster-stack">
     <section className="movie-rail home-poster-section" aria-label="Trending movies">
       <HorizontalCardRail label="Trending movies" arrowPlacement="edges" visibleCount={7} minCardWidth={176} trackClassName="home-trending-track" header={<div className="section-heading"><div><h3>{moviesFallback ? 'Movie suggestions' : 'Trending movies'}</h3><p>{moviesFallback ? 'Trending is unavailable. Showing saved suggestions.' : 'Popular this week.'}</p></div><button className="home-section-link" onClick={() => onSelectSection('discover')}>Open Discover<ArrowRight size={15} /></button></div>}>
@@ -201,14 +207,77 @@ function remainingLabel(seconds) {
   return remainder ? `${hours} hr ${remainder} min remaining` : `${hours} hr remaining`;
 }
 
-function ContinueWatchingRail({ items, onResume, onRestart, onRemove, onViewCard }) {
+const watchingTabs = ['movies', 'shows', 'channels', 'all'];
+
+function continuationDetails(item, title) {
+  const provider = item.provider_name || (item.source.type === 'local_tv' ? 'TV Library' : 'Movie Library');
+  const subject = [title, item.episode_label].filter(Boolean).join(' · ');
+  if (item.available === false) {
+    return { caption: [`${provider} unavailable`, item.episode_label, 'Retry'].filter(Boolean).join(' · '),
+      playLabel: `Retry ${provider} for ${subject}` };
+  }
+  if (item.source.type === 'local_movie') return { caption: remainingLabel(item.remaining_seconds) };
+  if (item.source.type === 'local_tv') {
+    const { label, target, playable } = item.primary_action;
+    return { caption: `${label} · ${target.code} · ${target.title}${playable ? '' : ' · Missing locally'}` };
+  }
+  if (item.action === 'live') {
+    const watched = new Date(item.last_played_at * 1000);
+    return { caption: `Watch live · ${provider} · Last watched ${watched.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`,
+      playLabel: `Watch live · ${title} on ${provider}` };
+  }
+  if (item.action === 'reopen') {
+    const action = `Reopen on ${provider}`;
+    return { caption: [action, item.episode_label].filter(Boolean).join(' · '), playLabel: `${action} · ${subject}` };
+  }
+  const seconds = Math.floor(item.position_ms / 1000);
+  const time = item.remaining_seconds != null ? remainingLabel(item.remaining_seconds)
+    : `Resume at ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  return { caption: [provider, item.episode_label, time].filter(Boolean).join(' · '), playLabel: `Resume ${subject} on ${provider}` };
+}
+
+function ContinueWatchingRail({ items, tab = 'all', onTabChange, loading, errors = [], onRetry,
+  onResume, onRestart, onRemove, onViewCard, onChooseSource }) {
   const menuGroup = useId();
+  const trackId = useId();
+  function moveTab(event, index) {
+    const count = watchingTabs.length;
+    const next = { ArrowLeft: (index + count - 1) % count, ArrowRight: (index + 1) % count, Home: 0, End: count - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    event.currentTarget.parentElement.children[next].focus();
+    onTabChange(watchingTabs[next]);
+  }
+  const header = <div className="section-heading">
+    <div><p className="screen-kicker">Your screening room</p><h3 id="continue-watching-heading">Continue Watching</h3></div>
+    <SectionTabs variant="inline" role="tablist" aria-label="Continue Watching categories">
+      {watchingTabs.map((value, index) => <SectionTab key={value} type="button" role="tab" active={tab === value}
+        aria-selected={tab === value} aria-controls={trackId} tabIndex={tab === value ? 0 : -1}
+        onClick={() => onTabChange(value)} onKeyDown={event => moveTab(event, index)}>
+        {value[0].toUpperCase() + value.slice(1)}
+      </SectionTab>)}
+    </SectionTabs>
+  </div>;
   return <section className="continue-watching-panel" aria-labelledby="continue-watching-heading">
-    <HorizontalCardRail label="Continue Watching" arrowPlacement="header" cardWidth="156px" nativeScrollbar trackClassName="continue-watching-viewport" trackRole="region" trackLabel={items.some(item => item.media_type === 'tv') ? 'Continue Watching movies and TV shows' : 'Continue Watching movies'} header={<div className="section-heading"><div><p className="screen-kicker">Your screening room</p><h3 id="continue-watching-heading">Continue Watching</h3></div></div>}>
-        {items.map(item => <ContinueMovieCard key={item.path_key} title={item.media_type === 'tv' ? item.title : movieDisplayTitle(item)} menuGroup={menuGroup} posterUrl={item.poster_url} backdropUrl={item.backdrop_url} progress={item.progress}
-          remainingLabel={item.media_type === 'tv' ? `${item.primary_action.label} · ${item.primary_action.target.code} · ${item.primary_action.target.title}${item.primary_action.playable ? '' : ' · Missing locally'}` : remainingLabel(item.remaining_seconds)}
-          onResume={() => onResume(item)} onRestart={() => onRestart(item)} onRemove={() => onRemove(item)} onViewCard={item.media_type !== 'tv' ? () => onViewCard(item) : undefined} />)}
+    <HorizontalCardRail label="Continue Watching" arrowPlacement="header" cardWidth="156px" nativeScrollbar
+      trackClassName="continue-watching-viewport" trackRole="tabpanel" trackId={trackId}
+      trackLabel={`Continue Watching · ${tab}`} resetKey={tab} header={header}>
+      {items.map(item => {
+        const title = item.source.type === 'local_movie' ? movieDisplayTitle(item) : item.title;
+        const { caption, playLabel } = continuationDetails(item, title);
+        const menu = item.menu_actions;
+        return <ContinueMovieCard key={item.display_key} title={title} menuGroup={menuGroup}
+          posterUrl={item.poster_url} backdropUrl={item.backdrop_url} artworkKind={item.media_type === 'channel' ? 'logo' : 'poster'}
+          progress={item.action === 'resume' ? item.progress : null} remainingLabel={caption} playLabel={playLabel}
+          onResume={() => onResume(item)} onRestart={menu.includes('restart') && (() => onRestart(item))}
+          onRemove={menu.includes('remove') && (() => onRemove(item))} onViewCard={menu.includes('view_card') && (() => onViewCard(item))}
+          onChooseSource={item.available === false && item.can_choose_source && onChooseSource && (() => onChooseSource(item))} />;
+      })}
     </HorizontalCardRail>
+    {errors.length > 0 ? <WorkspaceEmptyState size="compact" role="status" title="Some viewing history is unavailable"
+      description={errors.join(' · ')} actions={<Button size="compact" type="button" onClick={onRetry}>Retry</Button>} />
+      : !items.length && <WorkspaceEmptyState size="compact" role="status"
+        title={loading ? 'Loading viewing history…' : `No ${tab} to continue`} />}
   </section>;
 }
 

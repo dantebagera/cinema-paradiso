@@ -1,10 +1,11 @@
 import { useId, useLayoutEffect, useState } from 'react';
 import { ChevronDown, ChevronUp, SlidersHorizontal } from 'lucide-react';
 import { formatCount } from '../utils/appUtils.js';
+import Button from './ui/Button.jsx';
 
 // Presentation only: opening controls never runs a search or changes selection.
-export default function WorkspaceControls({ search, filters, selection, actions, loadedCount = 0, countLabel = 'loaded', selectedCount = 0, summary, notice, expanded: controlledExpanded, onExpandedChange, autoCollapseKey = '' }) {
-  const [localExpanded, setLocalExpanded] = useState(false);
+export default function WorkspaceControls({ children, search, filters, selection, actions, headingIcon, regionLabel, defaultExpanded = false, loadedCount = 0, countLabel = 'loaded', selectedCount = 0, summary, notice, label = 'Search, filters & selection', expanded: controlledExpanded, onExpandedChange, autoCollapseKey = '' }) {
+  const [localExpanded, setLocalExpanded] = useState(defaultExpanded);
   const [temporaryExpanded, setTemporaryExpanded] = useState(false);
   useLayoutEffect(() => setTemporaryExpanded(false), [autoCollapseKey]);
   // A card temporarily hides controls without overwriting the user's preference.
@@ -20,18 +21,18 @@ export default function WorkspaceControls({ search, filters, selection, actions,
     onExpandedChange?.(next);
   }
   const bodyId = useId();
-  return <section className="workspace-controls" aria-label="Search, filters and selection">
+  return <section className="workspace-controls" aria-label={regionLabel || (label === 'Search, filters & selection' ? 'Search, filters and selection' : label)}>
     <div className="workspace-controls-strip">
-      <button type="button" className="workspace-controls-toggle" aria-label="Search, filters & selection" aria-expanded={expanded} aria-controls={bodyId} onClick={toggleExpanded}>
+      <Button type="button" variant="disclosure" className="workspace-controls-toggle" aria-label={label} aria-expanded={expanded} aria-controls={bodyId} onClick={toggleExpanded}>
         <span className="workspace-controls-heading">
-          <SlidersHorizontal size={16}/><span>Search, filters & selection</span>{expanded ? <ChevronUp size={16}/> : <ChevronDown size={16}/>}
+          {headingIcon ?? <SlidersHorizontal size={16}/>}<span>{label}</span>{expanded ? <ChevronUp size={16}/> : <ChevronDown size={16}/>}
         </span>
         <span className="workspace-controls-summary" role="status">
-          <span>{formatCount(loadedCount)} {countLabel}</span>
+          {loadedCount != null && <span>{formatCount(loadedCount)} {countLabel}</span>}
           {summary && <span title={summary}>{summary}</span>}
           {selectedCount > 0 && <strong>Selected: {formatCount(selectedCount)}</strong>}
         </span>
-      </button>
+      </Button>
       {actions && <div className="workspace-controls-actions">{actions}</div>}
     </div>
     {notice && <div className="workspace-controls-notice">{notice}</div>}
@@ -39,6 +40,7 @@ export default function WorkspaceControls({ search, filters, selection, actions,
       {search}
       {filters && <div className="workspace-controls-filters">{filters}</div>}
       {selection}
+      {children}
     </div>
   </section>;
 }

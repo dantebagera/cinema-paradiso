@@ -1,4 +1,5 @@
 import Button from '../../components/ui/Button.jsx';
+import FormField, { Select } from '../../components/ui/FormField.jsx';
 import { Pause, Play, Square, WandSparkles } from 'lucide-react';
 import { formatCount } from '../../utils/appUtils.js';
 import IPTVMetadataProgress from './IPTVMetadataProgress.jsx';
@@ -21,8 +22,8 @@ function IPTVEnrichmentOverview({ worker, workerLabel, syncing, onRetryProjectio
   return <>
     <div className="iptv-enrichment-progress">
       <IPTVMetadataProgress label="IPTV first-pass progress" processed={handled} total={sources}
-        description="provider sources handled" remainingLabel="pending CP work"
-        segments={[[ 'is-accepted', 'handled', handled ]]} />
+        description="listings processed" remainingLabel="left to process"
+        segments={[[ 'is-accepted', 'processed', handled ]]} />
       <div className="iptv-progress-facts">
         <span>Accepted matches <strong>{formatCount(Number(matches['matched-auto'] || 0) + Number(matches['matched-manual'] || 0))}</strong></span>
         <span>No verified match <strong>{formatCount(matches.unmatched || 0)}</strong></span>
@@ -54,6 +55,57 @@ function IPTVEnrichmentOverview({ worker, workerLabel, syncing, onRetryProjectio
   </>;
 }
 
+function UsageEstimate({ count, requests, stage }) {
+  if (!Number.isFinite(count)) return null;
+  return <p>{formatCount(count)} {count === 1 ? 'listing' : 'listings'} {stage} · Up to {formatCount(requests)} first-pass ChatGPT {requests === 1 ? 'request' : 'requests'}. Local matches can reduce usage. Retries may use additional requests.</p>;
+}
+
+function AutomaticMaintenance({ worker, current, control, onControl }) {
+  if (!worker) return null;
+  const enabled = Boolean(worker.automatic_maintenance_enabled);
+  const handoff = worker.maintenance_handoff;
+  const job = handoff?.job;
+  const remaining = worker.automatic_remaining;
+  const count = job?.total ?? handoff?.selected_count;
+  const selected = ['pending', 'linked', 'empty'].includes(handoff?.state);
+  const reason = job?.wait_reason || handoff?.wait_reason;
+  const waiting = {
+    bulk_job_already_active: 'Waiting for the current matching job to finish.',
+    bulk_apply_active: 'Waiting for saved matches to finish applying.',
+    iptv_projection_in_progress: 'Waiting for the provider catalog to finish preparing.',
+    bulk_configuration_changed: 'AI settings changed since this run started. Review the remaining listings in Maintenance.',
+    bulk_protocol_changed: 'Matching was updated since this run started. Review the remaining listings in Maintenance.',
+    integration_missing: 'Set up the IPTV TMDB credential in Settings.',
+    consent_required: 'Check account permission and IPTV title sharing in AI Settings.',
+    model_required: 'Choose a ChatGPT model in AI Settings.',
+    matching_status_unavailable: 'Matching status is unavailable for the selected ChatGPT account.',
+  };
+  return <div>
+    <div className="iptv-metadata-actions">
+      <FormField label="Automatic Maintenance matching"><Select value={enabled ? 'on' : 'off'}
+        disabled={!current || Boolean(control)} onChange={event => onControl('automatic-maintenance', event.target.value === 'on')}>
+        <option value="off">Off</option><option value="on">On</option>
+      </Select></FormField>
+    </div>
+    {!enabled && <p>Enrichment uses 0 ChatGPT requests. Turn On to match unresolved listings automatically after this provider’s next run.</p>}
+    {enabled && <>
+      {(!selected || remaining > 0) && <UsageEstimate count={remaining} requests={Math.ceil(remaining / 100)} stage="left in enrichment" />}
+      {selected && (count === 0 ? <p>No listings from this run need Maintenance. Zero ChatGPT requests.</p> :
+        <UsageEstimate count={count} requests={job?.estimated_requests ?? Math.ceil(count / 100)} stage="from the completed enrichment run" />)}
+      {job && <>
+        <IPTVMetadataProgress label="Automatic Maintenance matching progress" processed={job.processed} total={job.total}
+          description="listings processed" segments={[[ 'is-accepted', 'processed', job.processed ]]} />
+        <p>Checked by CP {formatCount(job.local_checked)} · ChatGPT requests used {formatCount(job.requests_used)}</p>
+      </>}
+      {['account_disconnected', 'chatgpt_reconnect'].includes(reason) ?
+        <p role="status">Waiting for ChatGPT reconnect. Reconnect the original account in <a href="/settings">AI Settings</a>.</p> :
+        reason ? <p role="status">{job?.message || waiting[reason] || 'Matching is waiting: ' + reason.replaceAll('_', ' ')}</p> :
+          job ? <p role="status">{job.message || job.state}</p> :
+            handoff?.state === 'pending' && <p role="status">Waiting to start Maintenance matching.</p>}
+    </>}
+  </div>;
+}
+
 export default function IPTVEnrichmentPanel({ worker, current, syncing, settings, control, controlError,
   statusError, onControl, onRetryProjection, onRefresh }) {
   const state = worker?.state || 'idle';
@@ -73,6 +125,7 @@ export default function IPTVEnrichmentPanel({ worker, current, syncing, settings
     <p>CP classifies sources and looks up eligible films using provider and TMDB evidence.</p>
     {!worker && !statusError && <p role="status">Loading provider enrichment status…</p>}
     <IPTVEnrichmentOverview worker={worker} workerLabel={workerLabel} syncing={syncing} onRetryProjection={onRetryProjection} />
+    <AutomaticMaintenance worker={worker} current={current} control={control} onControl={onControl} />
     <div className="iptv-worker-controls iptv-dashboard-controls">
       {startRequested && <Button variant="primary" type="button"  disabled>
         <WandSparkles size={15} /> Starting enrichment…</Button>}
@@ -92,7 +145,7 @@ export default function IPTVEnrichmentPanel({ worker, current, syncing, settings
       {control === 'cancel' && <span role="status">Cancelling future work…</span>}
       {statusError && <Button type="button"  onClick={onRefresh}>Refresh IPTV status</Button>}
     </div>
-    {!control && current && !syncing && state === 'complete' && !hasWork && !restart &&
+    {!worker?.automatic_maintenance_enabled && !control && current && !syncing && state === 'complete' && !hasWork && !restart &&
       <p role="status">The first pass is complete. Review unmatched listings in Maintenance → IPTV.</p>}
     {(statusError || controlError) && <p role="alert">{controlError || statusError}</p>}
   </section>;

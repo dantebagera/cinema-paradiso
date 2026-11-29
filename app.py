@@ -1,3 +1,4 @@
+from services import indexer_browse
 from services.tmdb_people import normalize_tmdb_person_details
 import atexit
 import copy
@@ -12,6 +13,7 @@ import hashlib
 import threading
 import subprocess
 import socket
+import sqlite3
 import sys
 import tempfile
 import traceback
@@ -38,7 +40,7 @@ from services.movie_awards_routes import register_movie_awards_routes
 from services.movie_ratings import MovieRatingsService, movie_identity
 from services.movie_ratings_store import MovieRatingsStore
 from services.movie_ratings_routes import register_movie_ratings_routes
-from services.library_tmdb_ratings import LibraryTmdbRatings
+from services.library_tmdb_ratings import LibraryTmdbRatings, tmdb_vote_observation
 from services.plex_transport import plex_json
 from services.movie_awards_refresh import MovieAwardsRefresh, BoundedSourceTransport, RuntimeAwardsSources, bundled_seed_loader
 from services.catalog_writer_lease import CatalogWriterLease, CatalogWriterLeaseError
@@ -56,6 +58,8 @@ from services.streaming_templates import (
     effective_tv_template, identify_streaming_provider, legacy_streamer,
     movie_streaming_sources, streaming_provider_options, validate_tv_template,
 )
+from services.web_stream_history import WebStreamHistory
+from services.web_stream_routes import register_web_stream_routes
 from services.iptv_provider_manager import IPTVProviderManager
 from services.iptv_routes import register_iptv_routes
 from services.player_config import PlayerConfig
@@ -317,7 +321,7 @@ SOURCE_SEARCH_INDEXER_TIMEOUT_SECONDS = 12
 SOURCE_SEARCH_JOB_DEADLINE_SECONDS = 60
 SOURCE_SEARCH_JOB_WORKERS = 5
 SOURCE_SEARCH_JOB_TTL_SECONDS = 900
-FOLLOWED_RELEASE_QUERY_TIMEOUT_SECONDS = 8
+FOLLOWED_RELEASE_QUERY_TIMEOUT_SECONDS = 20
 FOLLOWED_RELEASE_DEADLINE_SECONDS = 25
 FOLLOWED_RELEASE_WORKERS = 3
 FOLLOWED_RELEASE_RSS_TIMEOUT_SECONDS = 3
@@ -398,7 +402,7 @@ YTS_SOURCE_IDENTITY_CACHE_TTL_SECONDS = 24 * 60 * 60
 YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS = 10
 YTS_SOURCE_IDENTITY_MAX_BYTES = 2 * 1024 * 1024
 _yts_source_identity_cache = {}
-_yts_rss_source_urls = {}
+_yts_source_url_evidence = {}
 _yts_source_identity_cache_lock = threading.RLock()
 _tmdb_key       = _cfg.get('tmdb_key', '')
 _youtube_api_key = str(_cfg.get('youtube_api_key', '') or '').strip()
@@ -447,17 +451,27 @@ _qbt_download_dir = _cfg.get('qbt_download_dir', '')
 _qbt_incomplete_dir = _cfg.get('qbt_incomplete_dir', '')
 _qbt_webui_port = int(_cfg.get('qbt_webui_port', DEFAULT_WEBUI_PORT) or DEFAULT_WEBUI_PORT)
 _iptv_provider_manager = None
+_iptv_provider_manager_lock = threading.RLock()
+
+
+def _new_iptv_provider_manager(user_dir, *, migrate_legacy=True):
+    from services.iptv_maintenance_handoff import IPTVMaintenanceHandoffs
+    handoffs = IPTVMaintenanceHandoffs(_ai_provider_service, _get_ai_job_service, _ai_check_permission, job_store=_get_ai_job_store)
+    return IPTVProviderManager(user_dir, migrate_legacy=migrate_legacy, handoffs=handoffs)
 
 
 def _get_iptv_provider_manager():
     global _iptv_provider_manager
-    if _iptv_provider_manager is None:
-        _iptv_provider_manager = IPTVProviderManager(_user_data_dir)
-    return _iptv_provider_manager
+    with _iptv_provider_manager_lock:
+        if _iptv_provider_manager is None:
+            _iptv_provider_manager = _new_iptv_provider_manager(_user_data_dir)
+        return _iptv_provider_manager
 
 
 register_iptv_routes(app, _get_iptv_provider_manager, ai_provider=lambda: _ai_provider_config.get('ai_provider', 'ollama'),
-                     data_root_provider=lambda: _user_data_dir)
+                     data_root_provider=lambda: _user_data_dir,
+                     review_account=lambda: _ai_provider_service.connection_selection().account_id,
+                     review_jobs=lambda: _get_ai_job_store())
 register_player_routes(
     app,
     _player_config,
@@ -710,6 +724,22 @@ def _is_yts_indexer_name(name):
     return 'yts' in text or 'yify' in text
 
 
+def _register_yts_source_urls(urls):
+    """Retain exact page links supplied by trusted server-side providers."""
+    now = time.monotonic()
+    eligible = []
+    for value in urls:
+        source_url = str(value or '').strip()
+        parsed = urllib.parse.urlparse(source_url)
+        if parsed.scheme in {'http', 'https'} and parsed.hostname:
+            eligible.append(source_url)
+    with _yts_source_identity_cache_lock:
+        expired = [url for url, expires_at in _yts_source_url_evidence.items() if expires_at <= now]
+        for url in expired:
+            del _yts_source_url_evidence[url]
+        _yts_source_url_evidence.update({url: now + YTS_SOURCE_IDENTITY_CACHE_TTL_SECONDS for url in eligible})
+
+
 def _is_yts_movie_source_url(value):
     source_url = str(value or '').strip()
     parsed = urllib.parse.urlparse(source_url)
@@ -718,10 +748,10 @@ def _is_yts_movie_source_url(value):
         return False
     if host in {'yts.mx', 'yts.gg', 'yts.bz', 'yts.lt'} and str(parsed.path or '').startswith('/movies/'):
         return True
-    # The configured feed establishes trust in its exact movie links even
-    # when YTS changes hostname or page path. Other pages need their own evidence.
+    # RSS and trusted indexer responses establish exact-link evidence across
+    # domain changes. Other pages on the same host need their own evidence.
     with _yts_source_identity_cache_lock:
-        return _yts_rss_source_urls.get(source_url, 0) > time.monotonic()
+        return _yts_source_url_evidence.get(source_url, 0) > time.monotonic()
 
 
 def _yts_source_imdb_id(value, *, timeout=YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS):
@@ -729,6 +759,7 @@ def _yts_source_imdb_id(value, *, timeout=YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS):
     source_url = str(value or '').strip()
     if not _is_yts_movie_source_url(source_url):
         return ''
+    timeout = min(timeout, YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS)
     now = time.monotonic()
     with _yts_source_identity_cache_lock:
         cached = _yts_source_identity_cache.get(source_url)
@@ -783,9 +814,9 @@ def _yts_result_matches_movie_identity(result, movie, *, require_verification=Fa
         return True
     source_url = (result or {}).get('infoUrl') or (result or {}).get('info_url') or ''
     source_imdb_id = _yts_source_imdb_id(source_url, timeout=timeout)
+    result['source_imdb_id'] = source_imdb_id
+    result['source_identity_verified'] = bool(source_imdb_id and source_imdb_id == expected_imdb_id)
     if source_imdb_id:
-        result['source_imdb_id'] = source_imdb_id
-        result['source_identity_verified'] = source_imdb_id == expected_imdb_id
         return source_imdb_id == expected_imdb_id
     return not require_verification
 
@@ -795,13 +826,28 @@ def _enabled_prowlarr_indexer_ids():
 
 
 def _prowlarr_search(indexer_ids=None, query='', limit=100, categories='2000', timeout=30):
-    return _prowlarr_client().search(
+    results = _prowlarr_client().search(
         query=query,
         indexer_ids=indexer_ids,
         limit=limit,
         categories=categories,
         timeout=timeout,
     )
+    # Only this server-to-provider boundary can supply search provenance.
+    # A display name or fields copied into a movie payload grant no URL trust.
+    requested_ids = {str(value) for value in indexer_ids or []}
+    trusted_ids = set(_effective_trusted_release_indexer_ids([
+        {'id': str(row.get('indexerId') or ''), 'name': row.get('indexer', '')}
+        for row in results
+    ]))
+    _register_yts_source_urls(
+        row.get('infoUrl') for row in results
+        if str(row.get('indexerId') or '') in trusted_ids
+        and str(row.get('indexerId') or '').strip()
+        and (not requested_ids or str(row['indexerId']) in requested_ids)
+        and _is_yts_indexer_name(row.get('indexer'))
+    )
+    return results
 
 
 def _movie_imdb_id(movie):
@@ -1188,16 +1234,7 @@ def _fetch_yts_rss_latest(limit=100, timeout=20):
                 })
             if rows:
                 rows = rows[:limit]
-                now = time.monotonic()
-                with _yts_source_identity_cache_lock:
-                    expired_urls = [url for url, expires_at in _yts_rss_source_urls.items()
-                                    if expires_at <= now]
-                    for url in expired_urls:
-                        del _yts_rss_source_urls[url]
-                    _yts_rss_source_urls.update({
-                        variant['info_url']: now + YTS_SOURCE_IDENTITY_CACHE_TTL_SECONDS
-                        for row in rows for variant in row['variants']
-                    })
+                _register_yts_source_urls(variant['info_url'] for row in rows for variant in row['variants'])
                 return rows
         except Exception:
             continue
@@ -3975,9 +4012,12 @@ def _probe_followed_release(movie, context=None):
     if not _movie_imdb_id(enriched):
         return {'searched': False, 'release': None}
     trusted_names = context.get('indexer_names') or set()
+    trusted_ids = {str(value) for value in context.get('indexer_ids') or []}
 
     def accepts(result):
-        if not _yts_result_matches_movie_identity(result, enriched, require_verification=True):
+        # Page eligibility never substitutes for this individual result's
+        # provenance. Reject source/quality before spending identity budget.
+        if str(result.get('indexerId') or '') not in trusted_ids:
             return False
         return _followed_release_candidate(result, trusted_names) is not None
 
@@ -3990,6 +4030,7 @@ def _probe_followed_release(movie, context=None):
             enriched=True,
             accept_result=accepts,
             stop_after_first=True,
+            require_complete=True,
         )
     except Exception:
         return {'searched': False, 'release': None}
@@ -4005,6 +4046,7 @@ def _find_best_followed_release(movie, context=None):
 def _followed_rss_release(movie, rows, *, identity_deadline_at=None):
     if not _movie_imdb_id(movie):
         return None
+    incomplete = False
     for row in rows or []:
         for variant in row.get('variants', []) or []:
             result = {
@@ -4016,6 +4058,9 @@ def _followed_rss_release(movie, rows, *, identity_deadline_at=None):
                 'downloadUrl': variant.get('download_url', ''),
                 'infoHash': variant.get('info_hash', ''),
             }
+            candidate = _followed_release_candidate(result, {'YTS RSS'}, indexer_override='YTS RSS')
+            if not candidate:
+                continue
             identity_timeout = (YTS_SOURCE_IDENTITY_TIMEOUT_SECONDS if identity_deadline_at is None
                                 else max(0, identity_deadline_at - time.monotonic()))
             if not _prowlarr_result_matches_movie(result, movie, identity_timeout=identity_timeout):
@@ -4026,10 +4071,12 @@ def _followed_rss_release(movie, rows, *, identity_deadline_at=None):
                                 else max(0, identity_deadline_at - time.monotonic()))
             if not _yts_result_matches_movie_identity(result, movie, require_verification=True,
                                                     timeout=identity_timeout):
+                if not result.get('source_imdb_id'):
+                    incomplete = True
                 continue
-            candidate = _followed_release_candidate(result, {'YTS RSS'}, indexer_override='YTS RSS')
-            if candidate:
-                return candidate
+            return candidate
+    if incomplete:
+        raise TimeoutError('RSS release identity could not be verified')
     return None
 
 
@@ -4573,12 +4620,14 @@ def app_data_config():
     try:
         os.makedirs(user_dir, exist_ok=True)
         os.makedirs(cache_dir, exist_ok=True)
-        next_iptv_provider_manager = IPTVProviderManager(user_dir)
+        next_iptv_provider_manager = _new_iptv_provider_manager(user_dir)
     except Exception as e:
         return jsonify({'error': f'Cannot create folder: {e}'}), 400
     previous_iptv_provider_manager = _iptv_provider_manager
     ai_root_changed = Path(user_dir).resolve() != Path(_user_data_dir).resolve()
     if ai_root_changed:
+        if previous_iptv_provider_manager and previous_iptv_provider_manager.handoffs:
+            previous_iptv_provider_manager.handoffs.close()
         _stop_ai_for_data_root_change()
     _stop_movie_awards_refresh()
     _stop_movie_ratings()
@@ -5156,12 +5205,18 @@ def _streaming_config_response():
     except (OSError, RuntimeError, ValueError):
         iptv_configured = True
         iptv_providers = []
+    return {
+        'iptv_configured': iptv_configured,
+        'iptv_providers': iptv_providers,
+        **_web_stream_config(),
+    }
+
+
+def _web_stream_config():
     rows = _streamer_rows()
     tv = rows.get(_streaming_tv_streamer_id, {}).get('tv')
     default_tv = effective_tv_template(_streaming_url_template, _streaming_tv_url_template)
     return {
-        'iptv_configured': iptv_configured,
-        'iptv_providers': iptv_providers,
         'enabled': _streaming_enabled,
         'label': _streaming_label,
         'url_template': _streaming_url_template,
@@ -5177,6 +5232,29 @@ def _streaming_config_response():
             'tv_stream_sandboxed': bool(tv and tv['mode'] == 'embed' and not rows[_streaming_tv_streamer_id].get('legacy')),
         } if _tv_enabled or _streaming_tv_url_template or tv else {}),
     }
+
+
+def _resolve_saved_web_result(target, page):
+    from functools import partial
+    from services.movie_stream_search import public_movie_profile
+    from services.movie_stream_sources import verify_candidates
+    from services.public_stream_page import fetch_public_page
+
+    identity = target['tmdb_id']
+    details = _ai_tmdb_provider_get('/movie/' + identity, {'append_to_response': 'credits,alternative_titles'})
+    profile = public_movie_profile(details, identity)
+    return verify_candidates(profile, [{'url': page}],
+                             partial(fetch_public_page, deadline=time.monotonic() + 20), lambda: False)
+
+
+def _get_web_stream_history():
+    return WebStreamHistory(_user_data_dir, lambda: {**_web_stream_config(), 'tv_enabled': _tv_enabled},
+                            youtube=lambda key: _youtube_movie_search.snapshot(key),
+                            research=lambda key: _get_ai_job_store().snapshot(key),
+                            resolve_research=_resolve_saved_web_result)
+
+
+register_web_stream_routes(app, _get_web_stream_history)
 
 
 @app.route('/api/streaming/config', methods=['GET', 'POST'])
@@ -6366,6 +6444,7 @@ def _library_check_v26():
                 'movie_key': str(match.get('movie_key', '') or canonical.get('movie_key') or ''),
                 'found': True,
                 'path': item['path'],
+                'playable': bool(_path_library_root(item['path']) and os.path.isfile(item['path'])),
                 'resolution': item.get('resolution', 'Unknown'),
                 'size_human': item.get('size_human', ''),
                 'maintenance_upgrade_candidate': canonical_card.get('maintenance_upgrade_candidate', False),
@@ -6381,6 +6460,7 @@ def _library_check_v26():
                 'imdb_id': str(q.get('imdb_id', '') or ''),
                 'found': False,
                 'path': '',
+                'playable': False,
                 'resolution': '',
                 'size_human': '',
             })
@@ -7414,8 +7494,8 @@ def _tmdb_page_metadata(provider_total_pages, page_size, provider_total_results=
     }
 
 
-def _tmdb_fetch_provider_page(page_url):
-    if not _TEST_MODE:
+def _tmdb_fetch_provider_page(page_url, *, use_cache=True):
+    if use_cache and not _TEST_MODE:
         now = time.monotonic()
         with _tmdb_page_window_cache_lock:
             cached = _tmdb_page_window_cache.get(page_url)
@@ -7426,7 +7506,7 @@ def _tmdb_fetch_provider_page(page_url):
     with urllib.request.urlopen(req, timeout=10) as resp:
         page_data = _json.loads(resp.read().decode())
 
-    if not _TEST_MODE:
+    if use_cache and not _TEST_MODE:
         with _tmdb_page_window_cache_lock:
             if len(_tmdb_page_window_cache) >= TMDB_PAGE_WINDOW_CACHE_LIMIT:
                 oldest_url = min(
@@ -7877,6 +7957,22 @@ def get_metadata():
         return jsonify({'error': str(e)}), 500
 
 
+def _browse_snapshot_namespace():
+    # Keep cached source links with the Prowlarr installation that supplied them.
+    return hashlib.sha256(_json.dumps([_prowlarr_url, _prowlarr_key]).encode()).hexdigest()
+
+
+@app.get('/api/explore/indexer-snapshot')
+def explore_indexer_snapshot():
+    source = request.args.get('indexer_id', '').strip() or 'all'
+    try:
+        snapshot = indexer_browse.read_snapshot(_user_data_dir, _browse_snapshot_namespace(), source)
+    except (OSError, ValueError, sqlite3.Error):
+        app.logger.warning('Browse snapshot could not be read')
+        snapshot = None
+    return jsonify({'snapshot': snapshot})
+
+
 @app.route('/api/explore/browse')
 def explore_browse():
     browse_query = request.args.get('q', '').strip()
@@ -7888,11 +7984,9 @@ def explore_browse():
         return jsonify({'error': 'Prowlarr not configured — click ⚙ Settings to enter your Prowlarr URL and API key.'}), 400
     try:
         # Fetch all enabled indexer IDs
-        indexers = []
-        try:
-            indexers = _fetch_enabled_prowlarr_indexers()
-        except Exception:
-            pass
+        started = time.time_ns()
+        namespace, directory = _browse_snapshot_namespace(), _user_data_dir
+        indexers = _fetch_enabled_prowlarr_indexers()
         indexer_ids = [ix['id'] for ix in indexers]
         if selected_indexer_id:
             if selected_indexer_id not in indexer_ids:
@@ -7910,15 +8004,18 @@ def explore_browse():
                 timeout=30,
             )
 
-        results = _fetch(browse_query)
-        if not browse_query and len(results) < 20:
-            fallback = _fetch('2025')
-            if len(fallback) > len(results):
-                results = fallback
+        results = _fetch(browse_query) if indexer_ids else []
+        release_facts = {}
 
         # Build deduplicated movie list
         movies = {}  # key -> {parsed_title, parsed_year, variants[]}
         for r in results:
+            if selected_indexer_id:
+                returned_id = r.get('indexerId')
+                if returned_id is not None and str(returned_id) != selected_indexer_id:
+                    continue
+                if returned_id is None and r.get('indexer') and r['indexer'] != selected_indexers[0]['name']:
+                    continue
             title = r.get('title', '')
             # Skip TV episodes
             if _TV_RE.search(title):
@@ -7939,6 +8036,7 @@ def explore_browse():
             size = r.get('size', 0)
             links = _prowlarr_result_links(r)
             variant = {
+                'published_at': r.get('publishDate', ''),
                 'resolution': res,
                 'seeders': r.get('seeders', 0),
                 'magnet_url': links['magnet_url'],
@@ -7951,6 +8049,7 @@ def explore_browse():
                 'title': title,
             }
             key = f"{parsed_title.lower()}_{parsed_year}"
+            indexer_browse.record_release(release_facts, key, variant)
             if key not in movies:
                 movies[key] = {'parsed_title': parsed_title, 'parsed_year': parsed_year, 'variants': [variant]}
             else:
@@ -7982,6 +8081,8 @@ def explore_browse():
             merged = []
             for row in _fetch_yts_rss_latest(limit=100):
                 key = f"{row.get('parsed_title', '').lower()}_{row.get('parsed_year', '')}"
+                for variant in row['variants']:
+                    indexer_browse.record_release(release_facts, key, variant)
                 existing = by_key.pop(key, None)
                 if existing:
                     seen = {
@@ -8000,11 +8101,25 @@ def explore_browse():
 
         if not rss_prioritized:
             processed.sort(key=lambda x: x['best_seeders'], reverse=True)
+        enabled_indexers = sorted(indexers, key=lambda ix: ix['name'].lower())
+        rows = processed[:100]
+        for row in rows:
+            facts = release_facts[f"{row['parsed_title'].lower()}_{row['parsed_year']}"]
+            row['release_count'] = len(facts['keys'])
+            row['posted_at'] = facts['posted_at']
+        checked_at = int(time.time() * 1000)
+        if latest and not browse_query:
+            try:
+                indexer_browse.save_snapshot(directory, namespace, selected_indexer_id or 'all', started,
+                                             {'results': rows, 'checked_at': checked_at, 'indexers': enabled_indexers})
+            except (OSError, sqlite3.Error):
+                app.logger.warning('Browse snapshot could not be saved')
         return jsonify({
-            'results': processed[:100],
+            'results': rows,
+            'checked_at': checked_at,
             'tmdb_enabled': bool(_tmdb_key),
             'all_indexers': sorted(indexer_names),
-            'indexers': sorted(indexers, key=lambda ix: ix['name'].lower()),
+            'indexers': enabled_indexers,
             'selected_indexer_id': selected_indexer_id,
         })
     except urllib.error.HTTPError as e:
@@ -9186,6 +9301,17 @@ def _normalize_tmdb_movie_summary(movie, fallback_title='', fallback_year=''):
     return normalized
 
 
+def _library_metadata_from_tmdb_response(raw, tmdb_id, checked_at):
+    metadata = _normalize_tmdb_metadata(raw)
+    try:
+        metadata.update(tmdb_vote_observation(raw, tmdb_id, checked_at))
+    except ValueError:
+        # Incomplete provider details may still supply a title, artwork or credits.
+        metadata.pop('tmdb_rating', None)
+        metadata.pop('tmdb_vote_count', None)
+    return metadata
+
+
 def _fetch_tmdb_metadata_by_id(tmdb_id, store=None, refresh=False, match_source='', *, raise_errors=False):
     tmdb_id = str(tmdb_id or '').strip()
     if not tmdb_id:
@@ -9202,9 +9328,12 @@ def _fetch_tmdb_metadata_by_id(tmdb_id, store=None, refresh=False, match_source=
                f"?api_key={urllib.parse.quote(_tmdb_key)}&language=en-US"
                f"&append_to_response=credits,videos,release_dates,keywords")
         req = urllib.request.Request(url, headers={'Accept': 'application/json'})
+        checked_at = time.time()
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = _json.loads(resp.read().decode())
-        metadata = _normalize_tmdb_metadata(raw)
+        if str(raw.get('id')) != tmdb_id:
+            raise ValueError('TMDB response identity mismatch')
+        metadata = _library_metadata_from_tmdb_response(raw, tmdb_id, checked_at)
         metadata.update(_normalize_tmdb_details_payload(raw))
         metadata['tmdb_id'] = tmdb_id
         if match_source:
@@ -9226,13 +9355,14 @@ def _fetch_tmdb_metadata_by_imdb(imdb_id, store=None, match_source='', *, raise_
         url = (f"https://api.themoviedb.org/3/find/{safe_id}"
                f"?api_key={urllib.parse.quote(_tmdb_key)}&external_source=imdb_id&language=en-US")
         req = urllib.request.Request(url, headers={'Accept': 'application/json'})
+        checked_at = time.time()
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = _json.loads(resp.read().decode())
         movie = next(iter(raw.get('movie_results') or []), {})
         tmdb_id = str(movie.get('id') or '')
         if not tmdb_id:
             return {}
-        metadata = _normalize_tmdb_metadata(movie)
+        metadata = _library_metadata_from_tmdb_response(movie, tmdb_id, checked_at)
         metadata.update(_normalize_tmdb_details_payload(movie))
         metadata.update({
             'tmdb_id': tmdb_id,
@@ -13690,6 +13820,26 @@ def _tv_config(data=None):
 
 register_tv_routes(app, _tv_services, lambda: _tv_enabled, _player_manager, _tv_acquisition, _tv_monitoring, _tv_config)
 
+from services.continue_watching import ContinueWatchingFeed, local_movies, local_shows, register_continue_watching
+
+_continue_watching_feed = ContinueWatchingFeed()
+
+
+def _read_home_history(tab, limit):
+    root = _user_data_dir
+    readers = {
+        'local_movie': lambda: local_movies(_playback_history.continue_watching(limit=None, reconcile_identity=False)),
+    }
+    if _tv_enabled:
+        readers['local_tv'] = lambda: local_shows(_tv_services()['read'].continue_watching(limit=None))
+    if _streaming_enabled:
+        readers['web'] = lambda: _get_web_stream_history().home_items()
+    return _continue_watching_feed.read(root, readers, lambda: IPTVProviderManager.home_history_sources(root),
+                                       tab, limit, web_tv_enabled=_tv_enabled)
+
+
+register_continue_watching(app, _read_home_history)
+
 
 def _get_movie_awards_store(*, create=False):
     path = Path(_user_data_dir) / 'awards' / 'awards.sqlite'
@@ -13702,7 +13852,7 @@ _movie_ratings_lock = threading.RLock()
 
 def _fetch_library_tmdb_votes(tmdb_id, api_key):
     query = urllib.parse.urlencode({'api_key': api_key, 'language': 'en-US'})
-    return _tmdb_fetch_provider_page(f'https://api.themoviedb.org/3/movie/{tmdb_id}?{query}')
+    return _tmdb_fetch_provider_page(f'https://api.themoviedb.org/3/movie/{tmdb_id}?{query}', use_cache=False)
 
 
 def _publish_library_tmdb_votes(repository, tmdb_ids):
@@ -13736,6 +13886,7 @@ def _ratings_owned_movies(identities):
             path = candidate['path_key']
             plex = _plex_cache.get(path) or repository.get_record('app_metadata/plex_metadata.json', path, {})
             result[identity['key']] = {'rating_key': plex.get('rating_key', ''),
+                'path': candidate.get('path', ''),
                 'identity': movie_identity({field: candidate.get(field) for field in ('tmdb_id', 'imdb_id', 'plex_guid')})}
             break
     return result
@@ -13814,6 +13965,8 @@ def _start_background_services():
     _library_ingestion_coordinator().recover_pending()
     _start_library_reconcile()
     _start_movie_awards_refresh()
+    if (Path(_user_data_dir) / 'iptv' / 'providers.json').is_file():
+        threading.Thread(target=_reconcile_iptv_handoffs, name='cp-iptv-matching-recovery', daemon=True).start()
     _library_observer().start()
     threading.Thread(
         target=LibraryStartupCatchup(
@@ -13843,6 +13996,20 @@ def _save_ai_provider_config(payload):
     _ai_provider_config = updates
 
 
+def _reconcile_iptv_handoffs(*, account_id=None):
+    if (Path(_user_data_dir) / 'iptv' / 'providers.json').is_file():
+        manager = _get_iptv_provider_manager()
+        if manager.handoffs:
+            manager.handoffs.recover(manager, account_id=account_id)
+
+
+def _stop_iptv_handoffs_for_account(account_id):
+    if (Path(_user_data_dir) / 'iptv' / 'providers.json').is_file():
+        manager = _get_iptv_provider_manager()
+        if manager.handoffs:
+            manager.handoffs.signed_out(manager, account_id)
+
+
 _chatgpt_auth_owner = None
 _chatgpt_auth_root = None
 
@@ -13870,7 +14037,8 @@ def _get_chatgpt_auth():
         # Keep crypto/JWT imports and all credential I/O out of Ollama-only startup.
         from services.chatgpt_auth import ChatGPTAuth
         from services.chatgpt_credentials import CredentialStore
-        _chatgpt_auth_owner = ChatGPTAuth(CredentialStore(root), on_disconnect=_on_chatgpt_disconnect)
+        _chatgpt_auth_owner = ChatGPTAuth(CredentialStore(root), on_disconnect=_on_chatgpt_disconnect,
+                                          on_reconnect=_on_chatgpt_reconnect)
         _chatgpt_auth_root = root
     return _chatgpt_auth_owner
 
@@ -13881,6 +14049,11 @@ def _load_chatgpt_skill(feature):
 
 
 def _ai_feature_dependency(feature, domain_id):
+    if feature == 'F7':
+        if not _streaming_enabled:
+            return 'movie_streaming_disabled'
+        if not _tmdb_key:
+            return 'tmdb_required'
     if feature == 'F6' and not (_tmdb_key and _youtube_service.api_key):
         return 'youtube_and_tmdb_required'
     if feature == 'F1' and not _tmdb_key:
@@ -13900,7 +14073,7 @@ def _ai_feature_dependency(feature, domain_id):
 
 
 def _ai_legacy_readiness(feature, domain_id):
-    if feature == 'F6':
+    if feature in ('F6', 'F7'):
         return {'ready': False, 'reason': 'select_chatgpt_in_settings'}
     ready = bool(_ollama_url and _ollama_model)
     if feature == 'F2':
@@ -13922,20 +14095,29 @@ _ai_job_store_owner = None
 _ai_job_store_root = None
 _ai_job_service_owner = None
 _ai_job_service_root = None
+_ai_job_owner_lock = threading.RLock()
 
 
 def _get_ai_job_store():
     global _ai_job_store_owner, _ai_job_store_root
-    root = Path(_user_data_dir).resolve()
-    if _ai_job_store_owner is None or root != _ai_job_store_root:
-        from services.ai_jobs import AIJobStore
-        _ai_job_store_owner, _ai_job_store_root = AIJobStore(root), root
-    return _ai_job_store_owner
+    with _ai_job_owner_lock:
+        root = Path(_user_data_dir).resolve()
+        if _ai_job_store_owner is None or root != _ai_job_store_root:
+            from services.ai_jobs import AIJobStore
+            _ai_job_store_owner, _ai_job_store_root = AIJobStore(root), root
+        return _ai_job_store_owner
 
 
-def _on_chatgpt_disconnect(account_id):
-    if _ai_job_store_owner is not None:
-        _ai_job_store_owner.disconnect(account_id)
+def _on_chatgpt_disconnect(account_id, reason):
+    try:
+        if reason == 'signed_out':
+            _stop_iptv_handoffs_for_account(account_id)
+    finally:
+        _get_ai_job_store().disconnect(account_id, reason)
+
+
+def _on_chatgpt_reconnect(account_id):
+    _reconcile_iptv_handoffs(account_id=account_id)
 
 
 def _get_chatgpt_transport(job_id=None):
@@ -14035,6 +14217,10 @@ def _ai_check_permission(selection):
         raise AIProviderError('account_disconnected', 409)
     if not profile.get('plan_enabled'):
         raise AIProviderError('consent_required', 409)
+    if selection.feature == 'F7':
+        reason = _ai_feature_dependency(selection.feature, selection.domain_id)
+        if reason:
+            raise AIProviderError(reason, 409)
     configured = _ai_provider_config.get('chatgpt') or {}
     if ((selection.feature == 'F3' and not configured.get('allow_movie_identity_hints'))
             or (selection.feature in ('F4', 'F5') and not configured.get('allow_iptv_titles'))):
@@ -14258,8 +14444,12 @@ def _ai_cancel_native_operation(operation):
 
 
 def _get_ai_job_service():
+    with _ai_job_owner_lock:
+        return _ai_job_service_for_root(Path(_user_data_dir).resolve())
+
+
+def _ai_job_service_for_root(root):
     global _ai_job_service_owner, _ai_job_service_root
-    root = Path(_user_data_dir).resolve()
     if _ai_job_service_owner is None or root != _ai_job_service_root:
         from services.ai_jobs import AIJobService
         from services.chatgpt_recommendations import Recommender
@@ -14268,6 +14458,9 @@ def _get_ai_job_service():
         from services.chatgpt_matching import NativeMatchJob
         from services.chatgpt_iptv import IPTVJob
         from services.chatgpt_youtube import YouTubeSearchJob
+        from services.movie_stream_search import MovieStreamSearchJob
+        from services.movie_stream_sources import verify_candidates
+        from services.public_stream_page import fetch_public_page
         store = _get_ai_job_store()
         recommender = Recommender(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
             _ai_resolve_recommendation, catalogue=_get_ai_catalogue(), scope_context=_ai_scope_context,
@@ -14293,8 +14486,12 @@ def _get_ai_job_service():
             dispatch_apply=lambda *args: _ai_job_service_owner.start_bulk_apply(*args))
         youtube = YouTubeSearchJob(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
                                    _youtube_movie_search, check_permission=_ai_check_permission)
+        stream_search = MovieStreamSearchJob(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
+            lambda identity: _ai_tmdb_provider_get('/movie/' + identity, {'append_to_response': 'credits,alternative_titles'}),
+            check_permission=_ai_check_permission, verify=verify_candidates, fetch=fetch_public_page)
         _ai_job_service_owner = AIJobService(store, {'F1': recommender.run, 'F2': agent.run, 'F3': matcher.run,
-                                                 'F4': iptv.run, 'F5': iptv.run, 'F6': youtube.run},
+                                                 'F4': iptv.run, 'F5': iptv.run, 'F6': youtube.run,
+                                                 'F7': stream_search.run},
             cancel_handlers={feature: _ai_cancel_native_operation for feature in ('F2', 'F3', 'F5')},
             reconcile_bulk_cancel=iptv.reconcile_cancelled_bulk)
         _ai_job_service_owner.domain_tools = domain_tools
@@ -14338,4 +14535,6 @@ if __name__ == '__main__':
             use_reloader=False,
         )
     finally:
+        if _iptv_provider_manager is not None and _iptv_provider_manager.handoffs:
+            _iptv_provider_manager.handoffs.close()
         _close_ai_jobs()

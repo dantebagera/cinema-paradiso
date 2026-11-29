@@ -1519,30 +1519,6 @@
   gap: 6px;
 }
 
-.iptv-workspace .iptv-metadata-badge {
-  width: max-content;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-ui);
-  background: #1c1e22;
-  color: var(--text-muted);
-  padding: 4px 8px;
-  font-size: 0.65rem;
-  font-weight: 850;
-}
-
-.iptv-workspace .iptv-metadata-badge.is-matched-auto,
-.iptv-workspace .iptv-metadata-badge.is-matched-manual {
-  border-color: #34d39955;
-  color: #a7f3d0;
-}
-
-.iptv-workspace .iptv-metadata-badge.is-ambiguous,
-.iptv-workspace .iptv-metadata-badge.is-error-retryable,
-.iptv-workspace .iptv-metadata-badge.is-error-terminal {
-  border-color: #f59e0b55;
-  color: #fcd34d;
-}
-
 .iptv-workspace .iptv-detail-note {
   margin: 0;
   color: var(--text-muted);
@@ -1787,9 +1763,6 @@
 .iptv-workspace .iptv-review-table span, .iptv-workspace .iptv-review-table small { color: var(--text-muted); }
 
 .iptv-workspace .iptv-movie-corner-actions { align-items: center; }
-.iptv-workspace .iptv-movie-corner-actions .iptv-metadata-badge { position: static; }
-.iptv-workspace .iptv-metadata-badge.is-matched-auto,
-.iptv-workspace .iptv-metadata-badge.is-matched-manual { background: #239b58; color: #f4fff8; border-color: #3ecf7a; }
 .iptv-workspace .iptv-expanded-provider-facts { display: flex; min-width: 0; flex-wrap: wrap; gap: 8px 18px; border-top: 1px solid var(--border); padding-top: 10px; }
 .iptv-workspace .iptv-expanded-provider-facts span { display: grid; min-width: 120px; gap: 3px; color: var(--text-faint); font-size: 11px; font-weight: 850; text-transform: uppercase; }
 .iptv-workspace .iptv-expanded-provider-facts strong { overflow: hidden; color: var(--text-soft); font-size: 13px; font-weight: 800; text-overflow: ellipsis; text-transform: none; white-space: nowrap; }
@@ -1857,6 +1830,9 @@
 .iptv-workspace .iptv-review-card-grid {
   margin-top: 4px;
 }
+
+.iptv-review-count { margin: 0; }
+.iptv-review-filter-fields { display: flex; flex-wrap: wrap; gap: 8px; }
 
 .iptv-workspace .iptv-card-selection {
   display: grid;
@@ -1977,6 +1953,16 @@
 .iptv-workspace .iptv-rebuild-controls > p,
 .iptv-workspace .iptv-rebuild-preview > p {
   color: var(--text-muted);
+}
+
+.iptv-workspace .iptv-researched-candidate {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+
+.iptv-workspace .iptv-researched-candidate + .iptv-researched-candidate {
+  margin-top: 8px;
 }
 
 .iptv-workspace .iptv-rebuild-controls > summary {
