@@ -9,4 +9,3 @@
 .youtube-search-controls small { color: var(--text-muted); }
 .youtube-movie-source .stream-source-stage { max-height: 48vh; }
 .youtube-movie-source .stream-player-shell { height: min(50vh, 500px); }
-.stream-player-shell video { width: 100%; height: 100%; }

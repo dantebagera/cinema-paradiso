@@ -4,7 +4,7 @@ from services.web_stream_history import WebSourceError
 
 
 def register_web_stream_routes(app, owner):
-    methods = {'launch': 'launch', 'resolve': 'resolve', 'opened': 'open_saved', 'hide': 'hide', 'progress': 'progress'}
+    methods = {'launch': 'launch', 'resolve': 'resolve', 'opened': 'open_saved', 'hide': 'hide'}
 
     @app.post('/api/web-history/<action>')
     def web_stream_history_action(action):

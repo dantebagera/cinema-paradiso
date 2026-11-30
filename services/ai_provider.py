@@ -6,8 +6,7 @@ import threading
 
 
 FEATURES = {'F1': 'Movie recommendations', 'F2': 'AI Control', 'F3': 'Movie Smart Match',
-            'F4': 'IPTV classification', 'F5': 'IPTV candidate matching', 'F6': 'YouTube movie search',
-            'F7': 'Just find it AI'}
+            'F4': 'IPTV classification', 'F5': 'IPTV candidate matching', 'F6': 'YouTube movie search'}
 CONFIG_KEYS = ('ai_provider', 'chatgpt', 'ai_config_generation')
 
 

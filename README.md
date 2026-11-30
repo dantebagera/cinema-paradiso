@@ -4,16 +4,15 @@
 
 Cinema Paradiso runs locally on Windows. Browse the media you own, discover what to watch next, follow movies and TV episodes, review downloads, repair metadata, and play titles through the native player or configured streaming sources. Connect Plex, TMDB, Prowlarr, Xtream IPTV, Ollama, or ChatGPT for the features you want.
 
-**Latest Windows portable release · [v3.1.1](https://github.com/dantebagera/cinema-paradiso/releases/tag/v3.1.1)**
+**Latest Windows portable release · [v3.1.2](https://github.com/dantebagera/cinema-paradiso/releases/tag/v3.1.2)**
 
-[Download ZIP](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip) · [SHA-256 checksum](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip.sha256) · [What's new](#whats-new-in-v311) · [Installation](#installation)
+[Download ZIP](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.2/Cinema-Paradiso-3.1.2-Portable.zip) · [SHA-256 checksum](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.2/Cinema-Paradiso-3.1.2-Portable.zip.sha256) · [What's new](#whats-new-in-v312) · [Installation](#installation)
 
 Your catalog and settings stay on your machine. Configured online integrations contact their respective services. Optional ChatGPT features send the evidence allowed for that task.
 
-## What's new in v3.1.1
+## What's new in v3.1.2
 
 - **Continue Watching** brings local movies and episodes, IPTV, and website streams into one Home rail. CP resumes progress when the player reports it. Website entries reopen the saved page.
-- **Movie Stream** adds **Just find it AI**, an on-demand web search with a connected ChatGPT account. Results prioritize original-language audio and offer in-app playback or a link to the website, depending on the source.
 - **Discover** has a Prowlarr indexer picker, a Recently posted sort, and release counts. Returning to an indexer can show the last successful result while CP checks for new releases.
 - **IPTV Movies** use the shared desktop Movie cards. Maintenance starts with local and TMDB matching, supports optional ChatGPT interpretation, and offers separate web research for unresolved films.
 - **Movie Follow** can catch eligible releases from trusted search results outside RSS after verifying the release page against the movie's IMDb identity. Movie download review closes when the client accepts the submission.
@@ -78,7 +77,7 @@ AI Control is a review workspace for natural-language requests, using the select
 
 Downloads uses the original qBittorrent WebUI inside Cinema Paradiso. The embedded client is isolated from any qBittorrent installation already registered as the operating system's default torrent client.
 
-- The v3.1.1 portable ZIP includes qBittorrent 5.2.2, FFmpeg 8.1.1, and native player 0.1.38.
+- The v3.1.2 portable ZIP includes qBittorrent 5.2.2, FFmpeg 8.1.1, and native player 0.1.38.
 - Cinema Paradiso submissions are tagged `cinema-paradiso` and download to an incomplete staging folder.
 - Removing an unfinished CP submission in qBittorrent is treated as a normal cancellation; CP does not move its data or update the catalog.
 - Transfer completion, moving the unchanged payload, torrent cleanup, and Library publication are separate steps. A completed transfer can still require import or metadata review; recovery reuses the existing job.
@@ -137,7 +136,7 @@ User lists, Watched and Watchlist states, edited collections, followed releases,
 - Optional: TMDB API key
 - Optional: Ollama or a connected ChatGPT account for AI features
 - Optional: Xtream IPTV subscription
-- FFmpeg for integrated IPTV playback (included in the v3.1.1 portable ZIP)
+- FFmpeg for integrated IPTV playback (included in the v3.1.2 portable ZIP)
 
 ---
 
@@ -145,11 +144,11 @@ User lists, Watched and Watchlist states, edited collections, followed releases,
 
 ### Windows Quick Start
 
-These steps install the v3.1.1 portable release on Windows 10 or 11 x64.
+These steps install the v3.1.2 portable release on Windows 10 or 11 x64.
 
 1. Install Python 3.10+ and Node.js 18+ with npm if they are not already available.
-2. Download [Cinema-Paradiso-3.1.1-Portable.zip](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip) and its [SHA-256 file](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.1/Cinema-Paradiso-3.1.1-Portable.zip.sha256).
-3. In PowerShell, run `Get-FileHash .\Cinema-Paradiso-3.1.1-Portable.zip -Algorithm SHA256` and compare the hash with the SHA-256 file. Extract the ZIP into its own folder and run `run.bat`.
+2. Download [Cinema-Paradiso-3.1.2-Portable.zip](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.2/Cinema-Paradiso-3.1.2-Portable.zip) and its [SHA-256 file](https://github.com/dantebagera/cinema-paradiso/releases/download/v3.1.2/Cinema-Paradiso-3.1.2-Portable.zip.sha256).
+3. In PowerShell, run `Get-FileHash .\Cinema-Paradiso-3.1.2-Portable.zip -Algorithm SHA256` and compare the hash with the SHA-256 file. Extract the ZIP into its own folder and run `run.bat`.
 4. The launcher creates a Python environment, installs dependencies, builds the frontend, starts Flask, and opens [http://localhost:5000](http://localhost:5000). Keep its console open to see errors.
 5. Open Settings to configure your library folders and the integrations you need.
 
@@ -161,7 +160,7 @@ The GitHub **Source code** archives and a Git clone are for development; they do
 
 ### Manual Setup
 
-Clone `main` to build the v3.1.1 source. The native-player runtimes used by the portable release are packaged separately.
+Clone `main` to build the v3.1.2 source. The native-player runtimes used by the portable release are packaged separately.
 
 ```bash
 git clone --branch main https://github.com/dantebagera/cinema-paradiso.git
@@ -209,7 +208,7 @@ Example:
 
 Only a movie library folder is required. Integrations are optional.
 
-The v3.1.1 portable release bundles qBittorrent, FFmpeg, and the first-party native player. Settings retains the user-triggered qBittorrent update control. Torrent mode and completed/incomplete folders remain configurable.
+The v3.1.2 portable release bundles qBittorrent, FFmpeg, and the first-party native player. Settings retains the user-triggered qBittorrent update control. Torrent mode and completed/incomplete folders remain configurable.
 
 ---
 

@@ -1,6 +1,5 @@
 """Generic AI HTTP composition; no inference or catalogue business rules."""
 from functools import wraps
-import re
 import threading
 from urllib.parse import urlsplit
 from flask import jsonify, request
@@ -8,7 +7,7 @@ from services.ai_jobs import (
     AIJobError, AUTOMATIC_CATEGORY_SCOPE, BULK_OUTCOMES, IPTVReviewEvidence, bulk_catalog_generation, bulk_extra_calls,
     bulk_failed_after_sync, supports_bulk_catalog_resume,
 )
-from services.ai_provider import AIProviderError
+from services.ai_provider import AIProviderError, FEATURES
 from services.iptv_movie_store import IPTVSelectionError
 from services.iptv_tmdb import IPTVTMDBError, proposal_candidates
 from services.iptv_maintenance_handoff import bulk_scan_options, create_bulk_scan, continue_bulk_scan
@@ -107,7 +106,7 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
             if not identity:
                 raise
             job = store.snapshot(identity, page_size=1)
-            if (job['selection']['account_id'] != account
+            if (job['feature'] not in FEATURES or job['selection']['account_id'] != account
                     or not (job['request'].get('enrichment_run_id') or job['cursor'].get('bulk_web_research'))
                     or job['state'] not in ('paused', 'cancelled')):
                 raise
@@ -115,6 +114,8 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
         if provider_id is not None:
             return store.latest_bulk_job(account, provider_id, **page), False
         operation = store.snapshot(job_id, **page)
+        if operation['feature'] not in FEATURES:
+            raise AIProviderError('job_unavailable', 404)
         if operation['selection']['account_id'] != account:
             raise AIProviderError('job_account_mismatch', 403 if page.get('review_view') else 409)
         return operation, False
@@ -285,40 +286,6 @@ def register_ai_routes(app, provider, *, auth_factory=None, transport_factory=No
         operation = service.store.create('F1', selection, request_data, data.get('request_key'))
         service.start(operation['id'])
         return jsonify({**operation, 'job_id': operation['id']}), 202
-
-    @app.post('/api/ai/movie-stream-search')
-    @local_json
-    def ai_movie_stream_search(data):
-        fields(data, ('tmdb_id', 'request_key'))
-        identity = data.get('tmdb_id')
-        if not isinstance(identity, str) or not re.fullmatch(r'[1-9][0-9]{0,10}', identity):
-            raise AIProviderError('movie_identity_required')
-        selection = provider.snapshot('F7', domain_id=identity)
-        if selection.provider != 'chatgpt':
-            raise AIProviderError('select_chatgpt_in_settings', 409)
-        check_permission(selection)
-        service = jobs()
-        operation = service.store.create('F7', selection, {'tmdb_id': identity}, data.get('request_key'))
-        service.start(operation['id'])
-        return jsonify({**operation, 'job_id': operation['id']}), 202
-
-    @app.get('/api/ai/movie-stream-search/receipt')
-    def ai_movie_stream_search_receipt():
-        request_key = request.args.get('request_key', '')
-        movie_id = request.args.get('tmdb_id', '')
-        if not 1 <= len(request_key) <= 160 or not re.fullmatch(r'[1-9][0-9]{0,10}', movie_id):
-            return jsonify(error={'code': 'invalid_search_request'}), 400
-        try:
-            account = provider.connection_selection().account_id
-            if account != request.args.get('account_id'):
-                raise AIProviderError('job_account_mismatch', 409)
-            identity = jobs().store.initial_request_job_id(account, 'F7', request_key)
-            job = owned_job(identity) if identity else None
-            response = jsonify(job=job if job and job['selection']['domain_id'] == movie_id else None)
-            response.cache_control.no_store = True
-            return response
-        except (AIProviderError, AIJobError) as error:
-            return jsonify(error={'code': error.code}), error.status
 
     @app.get('/api/ai/jobs/<job_id>')
     def ai_job_status(job_id):

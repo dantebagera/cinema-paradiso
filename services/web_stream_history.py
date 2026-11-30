@@ -6,9 +6,8 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import urlsplit
 
-from services.public_stream_page import public_https_url
 from services.youtube_playlist import VIDEO_ID_PATTERN
 
 
@@ -93,29 +92,10 @@ def template_destination(config, target, provider_id):
     return source, dict(url=url, mode=mode, sandboxed=sandboxed), digest([template, mode, sandboxed])
 
 
-def stable_page(value):
-    url = public_https_url(value)
-    parts = urlsplit(url)
-    # Persist public title/edition selectors only. Never retain opaque authentication parameters.
-    public_keys = {'v', 'id', 'title', 'movie', 'film', 'episode', 'season', 'edition', 'lang', 'language', 'version'}
-    if any(k.lower() not in public_keys or not re.fullmatch(r'[\w.-]{1,96}', v)
-           for k, v in parse_qsl(parts.query, keep_blank_values=True)):
-        raise unavailable('This result has no permanent public watch-page address.')
-    return url
-
-
-def asset_identity(url):
-    parts = urlsplit(public_https_url(url))
-    # A rotating signature must not change the identity, but version selectors must.
-    selectors = [(key, val) for key, val in parse_qsl(parts.query)
-                 if not re.search(r'(?i)(^x-amz-|^x-goog-|sig|token|expire|policy|credential|key-pair|^auth$)', key)]
-    return digest([parts.netloc, parts.path, selectors])
-
-
 class WebStreamHistory:
-    def __init__(self, root, config, *, youtube=None, research=None, resolve_research=None):
+    def __init__(self, root, config, *, youtube=None):
         self.path = Path(root) / 'web-stream-history.sqlite'
-        self.config, self.youtube, self.research, self.resolve_research = config, youtube, research, resolve_research
+        self.config, self.youtube = config, youtube
 
     @contextmanager
     def transaction(self):
@@ -157,27 +137,12 @@ class WebStreamHistory:
                 raise WebSourceError('That video is not an eligible result for this movie.')
             return dict(**target, kind=kind, provider_name='YouTube', video_id=video['video_id'],
                         video_title=plain(video['title']), mode=mode)
-        if kind == 'research':
-            job = self.research(plain(raw.get('job_id'), 120))
-            choice = next((r for r in (job.get('output') or {}).get('items', []) if r['id'] == raw.get('result_id')), None)
-            if (job.get('state') != 'completed' or job['selection'].get('feature') != 'F7'
-                    or str(job['selection'].get('domain_id')) != target['tmdb_id'] or not choice
-                    or mode not in ('browser', 'embed', 'video') or (mode != 'browser' and choice['mode'] != mode)
-                    or (mode == 'browser' and not choice.get('url'))):
-                raise WebSourceError('That result is no longer available for this movie.')
-            page = stable_page(choice.get('page_url') or choice.get('url'))
-            expected = choice.get('expected_duration_seconds') or choice.get('duration_seconds') or 0
-            if mode == 'video' and not expected:
-                raise WebSourceError('A verified full-film runtime is required.')
-            return dict(**target, kind=kind, page=page, provider_name=plain(choice['host']), mode=mode,
-                        asset=asset_identity(choice['play_url']) if mode != 'browser' else '',
-                        expected=expected)
         raise WebSourceError('Unknown web stream source.')
 
     @staticmethod
     def identifier(d):
         return digest([d['media_type'], d['tmdb_id'] or d['imdb_id'], d.get('season_number'), d.get('episode_number'),
-                       d['kind'], d.get('provider_id'), d.get('stamp'), d.get('video_id'), d.get('page'), d.get('asset'), d['mode']])
+                       d['kind'], d.get('provider_id'), d.get('stamp'), d.get('video_id'), None, None, d['mode']])
 
     @staticmethod
     def source(row):
@@ -221,18 +186,7 @@ class WebStreamHistory:
         if d['kind'] == 'youtube':
             path = 'watch?v=' if d['mode'] == 'browser' else 'embed/'
             return dict(url='https://www.youtube.com/' + path + d['video_id'], mode=d['mode'])
-        page = stable_page(d['page'])
-        if d['mode'] == 'browser':
-            return dict(url=page, mode='browser')
-        rows = self.resolve_research(d, page)
-        match = next((r for r in rows if r['mode'] == d['mode'] and
-                      stable_page(r.get('page_url') or r.get('url')) == page and asset_identity(r['play_url']) == d['asset']), None)
-        if not match:
-            raise unavailable('The original version is no longer available on its saved page.')
-        fresh_expected = match.get('expected_duration_seconds') or match.get('duration_seconds')
-        if d['mode'] == 'video' and (not fresh_expected or abs(d['expected'] - fresh_expected) > 2):
-            raise unavailable('The full-film runtime on the saved page has changed.')
-        return dict(url=public_https_url(match['play_url']), mode=d['mode'], item=match)
+        raise unavailable('This saved web source is no longer supported.')
 
     def resolve(self, ref):
         with self.transaction() as db:
@@ -247,10 +201,7 @@ class WebStreamHistory:
             row = self.find(db, ref)
             d = json.loads(row['details'])
             config = self.config()
-            if not self.enabled(config, d):
-                raise unavailable('Web streaming is disabled.')
-            if d['kind'] == 'template':
-                self.destination(d, config)
+            self.destination(d, config)
             now = time.time()
             revision = max(int(now * 1_000_000), row['revision'] + 1)
             db.execute('UPDATE launches SET revision=?,intent=?,activity=?,sequence=0 WHERE id=?',
@@ -264,31 +215,6 @@ class WebStreamHistory:
                 return dict(ignored=True)
             db.execute('UPDATE launches SET hidden=1,intent=MAX(intent,?) WHERE id=?', (int(time.time()*1_000_000), row['id']))
             return dict(hidden=True)
-
-    def progress(self, ref):
-        with self.transaction() as db:
-            row = self.find(db, ref, visible=False)
-            d = json.loads(row['details'])
-            if d['mode'] != 'video' or not self.enabled(self.config(), d):
-                raise unavailable('This source has no verified playback clock.')
-            seq, pos, total = (ref.get(k) for k in ('sequence', 'position_ms', 'duration_ms'))
-            if (not all(type(v) is int for v in (seq, pos, total)) or not 0 < seq < 2**31
-                    or not 0 <= pos <= total <= 604800000 or total <= 0 or not d['expected']
-                    or total < d['expected'] * 920 or ref.get('event') not in ('checkpoint', 'ended')
-                    or (ref['event'] == 'ended' and total - pos > 2000)):
-                raise WebSourceError('Invalid full-film playback measurement.')
-            if row['revision'] != ref.get('revision') or row['hidden'] or seq <= row['sequence']:
-                return dict(ignored=True)
-            measured_at = ref.get('measured_at_ms')
-            if measured_at is None:
-                activity = time.time()
-            elif type(measured_at) is int and 0 < measured_at <= (time.time() + 60) * 1000:
-                activity = measured_at / 1000
-            else:
-                raise WebSourceError('Invalid playback measurement time.')
-            db.execute('UPDATE launches SET position=?,duration=?,sequence=?,hidden=?,activity=MAX(activity,?) WHERE id=?',
-                       (pos, total, seq, ref['event'] == 'ended', activity, row['id']))
-            return dict(saved=True)
 
     @staticmethod
     def episode_label(d):
@@ -306,7 +232,7 @@ class WebStreamHistory:
         items = []
         for row in rows:
             d = json.loads(row['details'])
-            if not self.enabled(config, d):
+            if d['kind'] not in ('template', 'youtube') or not self.enabled(config, d):
                 continue
             reason = ''
             if d['kind'] == 'template':
@@ -314,10 +240,9 @@ class WebStreamHistory:
                     self.destination(d, config)
                 except (ValueError, KeyError) as error:
                     reason = str(error)
-            resume = d['mode'] == 'video' and bool(row['position'])
             items.append(dict(media_type=d['media_type'], tmdb_id=d['tmdb_id'], imdb_id=d['imdb_id'], title=d['title'], poster_url=d['poster_url'],
                               provider_name=d['provider_name'], episode_label=self.episode_label(d) or d.get('video_title', ''),
-                              source=self.source(row), last_played_at=row['activity'], action='resume' if resume else 'reopen',
+                              source=self.source(row), last_played_at=row['activity'], action='reopen',
                               position_ms=row['position'], duration_ms=row['duration'], available=not reason, unavailable_reason=reason,
-                              menu_actions=['restart','remove'] if resume else ['remove'], open_mode=d['mode']))
+                              menu_actions=['remove'], open_mode=d['mode']))
         return items

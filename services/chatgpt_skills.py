@@ -11,8 +11,7 @@ from services.iptv_movie_classifier import CATEGORIES
 
 ROOT = Path(__file__).resolve().parents[1] / 'resources/ai/chatgpt'
 SKILLS = {'F1': 'movie-curator', 'F2': 'ai-control', 'F3': 'movie-identity',
-          'F4': 'iptv-classification', 'F5': 'iptv-matching', 'F6': 'youtube-movie-search',
-          'F7': 'movie-stream-search'}
+          'F4': 'iptv-classification', 'F5': 'iptv-matching', 'F6': 'youtube-movie-search'}
 
 
 def object_schema(properties):
@@ -44,7 +43,6 @@ SCHEMAS = {
             'confidence': CONFIDENCE, 'evidence_summary': SUMMARY}), maximum=25)}),
     'F5': object_schema({'tmdb_id': {'type': 'integer', 'minimum': 0}}),
     'F6': object_schema({'queries': array_schema(TITLE, maximum=3), 'explanation': SUMMARY}),
-    'F7': None,  # Required hosted search returns a cited JSON message.
 }
 IPTV_HINT_SCHEMA = object_schema({'aliases': array_schema(TITLE, maximum=3)})
 IPTV_BULK_ROW_SCHEMA = object_schema({

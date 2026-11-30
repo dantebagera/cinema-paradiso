@@ -488,17 +488,6 @@ class AIJobStore:
             return 'interrupted'
         return state
 
-    def initial_request_job_id(self, account_id, feature, request_key):
-        """Recover a lost start receipt from the same unique key used by create()."""
-        if not self.path.is_file():
-            return None
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT id FROM jobs WHERE account_id=? AND session_key='new' AND feature=? AND request_key=?",
-                (account_id, feature, request_key),
-            ).fetchone()
-        return row['id'] if row else None
-
     def latest_bulk_job(self, account_id, provider_id, **page):
         job_id = self.latest_bulk_job_id(account_id, provider_id)
         return self.snapshot(job_id, **page) if job_id else None

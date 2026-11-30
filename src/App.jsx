@@ -1137,12 +1137,7 @@ function ArchiveApp() {
     if (source.type === 'web') {
       setWebContinueError(null);
       try {
-        await reopenWebHistory(item, { restart }, next => setStreamModal({
-          ...next, onSourceUnavailable: message => {
-            setStreamModal(null);
-            setWebContinueError({ item, restart, message });
-          },
-        }));
+        await reopenWebHistory(item, setStreamModal);
       } catch (error) {
         setWebContinueError({ item, restart, message: error.message });
       }

@@ -12,7 +12,6 @@ import useIPTVPlaybackSession from '../features/iptv/useIPTVPlaybackSession.js';
 import IPTVPlayer from '../features/iptv/IPTVPlayer.jsx';
 import IPTVSourceList from '../features/iptv/IPTVSourceList.jsx';
 import YouTubeMovieSource from './YouTubeMovieSource.jsx';
-import MovieWebSearchSource, { ResultPlayer, useMovieWebSearch } from './MovieWebSearchSource.jsx';
 import StreamSourceList from './StreamSourceList.jsx';
 import './streamPlayer.css';
 
@@ -59,8 +58,7 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
   const title = [state.title, state.year].filter(Boolean).join(' ');
   const [web, setWeb] = useState(state.embedUrl ? { url: state.embedUrl, sandboxed: state.sandboxed,
     mode: state.mode, onOpen: state.onExternalOpen } : null);
-  const [discovery, setDiscovery] = useState('');
-  const research = useMovieWebSearch(state.movie, config.enabled);
+  const [youtube, setYouTube] = useState(false);
   const [versions, setVersions] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -151,8 +149,7 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
   async function changeSource() {
     request.current?.abort();
     setWeb(null);
-    if (discovery === 'research') research.newSession();
-    setDiscovery('');
+    setYouTube(false);
     setVersions(null);
     setBusy(false);
     setError('');
@@ -172,13 +169,12 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
           : provider.state === 'unknown' ? 'Catalog unavailable' : 'Not in saved catalog' };
   }
 
-  async function chooseDiscovery(source) {
+  async function chooseYouTube() {
     const controller = beginRequest();
     try {
       await session.stopActive();
       if (controller.signal.aborted) return;
-      setDiscovery(source);
-      if (source === 'research') research.start();
+      setYouTube(true);
     } catch (failure) { if (!controller.signal.aborted) setError(failure.message); }
     finally { if (!controller.signal.aborted) setBusy(false); }
   }
@@ -188,19 +184,13 @@ export default function StreamPlayerModal({ state, config = {}, onClose }) {
       disabled: !selectableWebSources.includes(source), hideUnavailable: true,
       detail: selectableWebSources.includes(source) ? 'Availability unknown' : 'Movie identity unavailable' })),
     ...(config.enabled ? [{ id: 'youtube', title: 'YouTube', detail: 'Find full movies · runtime ±5%',
-      disabled: !state.movie?.tmdb_id, hideUnavailable: true, value: () => chooseDiscovery('youtube') }] : []),
-    ...(state.movie ? [{ id: 'research', title: 'Just find it AI', disabled: !config.enabled, hideUnavailable: true,
-      detail: research.setup || 'Search public websites for the full film', value: () => chooseDiscovery('research') }] : []),
+      disabled: !state.movie?.tmdb_id, hideUnavailable: true, value: chooseYouTube }] : []),
     ...other.map(provider => providerRow(provider, false)),
   ];
-  const canChangeSource = state.movie && (web || session.playback || versions || discovery);
+  const canChangeSource = state.movie && (web || session.playback || versions || youtube);
   return <StreamPlayerDialog title={title} onClose={onClose}
     headerActions={canChangeSource && <Button type="button" onClick={changeSource}>Change source</Button>}>
-      {state.directItem ? <ResultPlayer item={state.directItem} Player={WebStreamPlayer}
-        initialPosition={state.initialPosition} originalDuration={state.originalDuration}
-        playOnReady onPlayingSource={() => state.savedSource} onUnavailable={state.onSourceUnavailable} />
-        : discovery === 'research' ? <MovieWebSearchSource movie={state.movie} search={research} Player={WebStreamPlayer} />
-        : discovery === 'youtube' ? <YouTubeMovieSource movie={state.movie} Player={WebStreamPlayer} />
+      {youtube ? <YouTubeMovieSource movie={state.movie} Player={WebStreamPlayer} />
         : web?.mode === 'browser' ? <div className="stream-source-stage">
           <ActionLink href={web.url} target="_blank" rel="noopener noreferrer" onClick={web.onOpen}>Open in browser</ActionLink>
         </div>

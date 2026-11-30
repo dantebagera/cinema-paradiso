@@ -448,7 +448,6 @@ const manualSections = [
         "title": "Choose a movie source",
         "items": [
           "Pick a saved IPTV provider match or an available web source, then choose a specific IPTV version if prompted. Change source returns to the chooser.",
-          "Choose Just find it AI to search public watch pages with your connected ChatGPT account. Original audio appears first. Play in CP opens the video here, and Open website takes you to the watch page.",
           "Disabling web streaming does not disable IPTV. A Movie chooser can still offer saved IPTV sources; TV web episode links depend on the web streaming setting.",
           "“In catalog” refers to saved provider membership. “Catalog unavailable” means CP could not establish membership, not that the provider definitely lacks the movie."
         ]

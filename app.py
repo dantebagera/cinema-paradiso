@@ -5234,24 +5234,9 @@ def _web_stream_config():
     }
 
 
-def _resolve_saved_web_result(target, page):
-    from functools import partial
-    from services.movie_stream_search import public_movie_profile
-    from services.movie_stream_sources import verify_candidates
-    from services.public_stream_page import fetch_public_page
-
-    identity = target['tmdb_id']
-    details = _ai_tmdb_provider_get('/movie/' + identity, {'append_to_response': 'credits,alternative_titles'})
-    profile = public_movie_profile(details, identity)
-    return verify_candidates(profile, [{'url': page}],
-                             partial(fetch_public_page, deadline=time.monotonic() + 20), lambda: False)
-
-
 def _get_web_stream_history():
     return WebStreamHistory(_user_data_dir, lambda: {**_web_stream_config(), 'tv_enabled': _tv_enabled},
-                            youtube=lambda key: _youtube_movie_search.snapshot(key),
-                            research=lambda key: _get_ai_job_store().snapshot(key),
-                            resolve_research=_resolve_saved_web_result)
+                            youtube=lambda key: _youtube_movie_search.snapshot(key))
 
 
 register_web_stream_routes(app, _get_web_stream_history)
@@ -14049,11 +14034,6 @@ def _load_chatgpt_skill(feature):
 
 
 def _ai_feature_dependency(feature, domain_id):
-    if feature == 'F7':
-        if not _streaming_enabled:
-            return 'movie_streaming_disabled'
-        if not _tmdb_key:
-            return 'tmdb_required'
     if feature == 'F6' and not (_tmdb_key and _youtube_service.api_key):
         return 'youtube_and_tmdb_required'
     if feature == 'F1' and not _tmdb_key:
@@ -14073,7 +14053,7 @@ def _ai_feature_dependency(feature, domain_id):
 
 
 def _ai_legacy_readiness(feature, domain_id):
-    if feature in ('F6', 'F7'):
+    if feature == 'F6':
         return {'ready': False, 'reason': 'select_chatgpt_in_settings'}
     ready = bool(_ollama_url and _ollama_model)
     if feature == 'F2':
@@ -14217,10 +14197,6 @@ def _ai_check_permission(selection):
         raise AIProviderError('account_disconnected', 409)
     if not profile.get('plan_enabled'):
         raise AIProviderError('consent_required', 409)
-    if selection.feature == 'F7':
-        reason = _ai_feature_dependency(selection.feature, selection.domain_id)
-        if reason:
-            raise AIProviderError(reason, 409)
     configured = _ai_provider_config.get('chatgpt') or {}
     if ((selection.feature == 'F3' and not configured.get('allow_movie_identity_hints'))
             or (selection.feature in ('F4', 'F5') and not configured.get('allow_iptv_titles'))):
@@ -14458,9 +14434,6 @@ def _ai_job_service_for_root(root):
         from services.chatgpt_matching import NativeMatchJob
         from services.chatgpt_iptv import IPTVJob
         from services.chatgpt_youtube import YouTubeSearchJob
-        from services.movie_stream_search import MovieStreamSearchJob
-        from services.movie_stream_sources import verify_candidates
-        from services.public_stream_page import fetch_public_page
         store = _get_ai_job_store()
         recommender = Recommender(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
             _ai_resolve_recommendation, catalogue=_get_ai_catalogue(), scope_context=_ai_scope_context,
@@ -14486,12 +14459,8 @@ def _ai_job_service_for_root(root):
             dispatch_apply=lambda *args: _ai_job_service_owner.start_bulk_apply(*args))
         youtube = YouTubeSearchJob(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
                                    _youtube_movie_search, check_permission=_ai_check_permission)
-        stream_search = MovieStreamSearchJob(store, lambda selection, job_id: _get_chatgpt_transport(job_id),
-            lambda identity: _ai_tmdb_provider_get('/movie/' + identity, {'append_to_response': 'credits,alternative_titles'}),
-            check_permission=_ai_check_permission, verify=verify_candidates, fetch=fetch_public_page)
         _ai_job_service_owner = AIJobService(store, {'F1': recommender.run, 'F2': agent.run, 'F3': matcher.run,
-                                                 'F4': iptv.run, 'F5': iptv.run, 'F6': youtube.run,
-                                                 'F7': stream_search.run},
+                                                 'F4': iptv.run, 'F5': iptv.run, 'F6': youtube.run},
             cancel_handlers={feature: _ai_cancel_native_operation for feature in ('F2', 'F3', 'F5')},
             reconcile_bulk_cancel=iptv.reconcile_cancelled_bulk)
         _ai_job_service_owner.domain_tools = domain_tools

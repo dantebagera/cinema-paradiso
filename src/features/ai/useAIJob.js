@@ -2,10 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchJson } from '../../api/client.js';
 import { useAIProvider } from './AIProviderContext.jsx';
 import { aiJson, bulkJobActive, handoffWillRetry, jobIsRunning, jobStorageKey, requestKey } from './aiClient.js';
-import { cancelBody, cancelDialogJob, startDialogJob } from './dialogJob.js';
 
-export default function useAIJob(feature, providerId = '', { latestEndpoint, pinnedId, recoverStatus = false, enabled = true, dialogReceipt } = {}) {
-  const dialogScoped = Boolean(dialogReceipt);
+export default function useAIJob(feature, providerId = '', { latestEndpoint, pinnedId, recoverStatus = false, enabled = true } = {}) {
   const { config } = useAIProvider();
   const account = config?.chatgpt?.active_account_id;
   const storageKey = jobStorageKey(feature, account, providerId);
@@ -20,27 +18,18 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
   const [reviewReason, setReviewReason] = useState('');
   const [status, setStatus] = useState({ state: 'loading', lastAt: null });
   const [refresh, setRefresh] = useState(0);
-  const dialogRefresh = dialogScoped ? refresh : 0;
   const generation = useRef(0);
   const uncertainAction = useRef(null);
   const followedActive = useRef(null);
   const current = useRef(null);
-  const dialogRun = useRef(null);
   current.current = job;
   const remember = useCallback(next => {
     if (recoverStatus && !pinnedId && bulkJobActive(next)) followedActive.current = next.id;
     setJob(previous => previous?.id === next.id && previous.revision > next.revision ? previous : next);
     if (!recoverStatus) setError('');
-    if (dialogScoped && dialogRun.current && !(dialogRun.current.latest?.revision > next.revision)) dialogRun.current.latest = next;
-    if (!pinnedId && !dialogScoped) localStorage.setItem(storageKey, JSON.stringify({ id: next.id, session_id: next.session_id }));
+    if (!pinnedId) localStorage.setItem(storageKey, JSON.stringify({ id: next.id, session_id: next.session_id }));
     return next;
-  }, [storageKey, recoverStatus, pinnedId, dialogScoped]);
-
-  const leaveDialogRun = useCallback(() => {
-    const run = dialogRun.current;
-    dialogRun.current = null;
-    cancelDialogJob(run).catch(() => {});
-  }, []);
+  }, [storageKey, recoverStatus, pinnedId]);
 
   useEffect(() => {
     generation.current += 1;
@@ -51,7 +40,6 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
     setReviewView('pending_matches');
     setReviewReason('');
     setStatus({ state: account && enabled ? 'loading' : 'idle', lastAt: null });
-    if (dialogScoped) return () => { generation.current += 1; leaveDialogRun(); };
     if (!account || !enabled || recoverStatus) return () => { generation.current += 1; };
     let lookup;
     if (latestEndpoint) {
@@ -65,10 +53,10 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
       if (next && generation.current === stamp) remember(next);
     }).catch(failure => { if (generation.current === stamp) setError(failure.message); });
     return () => { generation.current += 1; };
-  }, [account, storageKey, remember, latestEndpoint, recoverStatus, enabled, dialogScoped, leaveDialogRun]);
+  }, [account, storageKey, remember, latestEndpoint, recoverStatus, enabled]);
 
   useEffect(() => {
-    if (recoverStatus || !job?.id || !account || !enabled || (dialogScoped && !jobIsRunning(job))) return undefined;
+    if (recoverStatus || !job?.id || !account || !enabled) return undefined;
     let cancelled = false;
     const stamp = generation.current;
     let timer;
@@ -82,7 +70,7 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
     }
     poll();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [job?.id, job?.state, account, page, remember, recoverStatus, enabled, dialogScoped, dialogRefresh]);
+  }, [job?.id, job?.state, account, page, remember, recoverStatus, enabled]);
 
   const scopedJob = job?.selection?.account_id === account && job?.selection?.domain_id === providerId ? job : null;
   useEffect(() => {
@@ -151,25 +139,19 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
   }, [recoverStatus, account, enabled, latestEndpoint, pinnedId, scopedJob?.id, page, reviewView, reviewReason, refresh, remember]);
 
   const start = useCallback(async (endpoint, body, { followUp = true } = {}) => {
-    const previousRun = dialogRun.current;
-    if (previousRun && !previousRun.uncertain && (!previousRun.latest || jobIsRunning(previousRun.latest))) {
-      return previousRun.accepted;
-    }
     const previous = current.current;
     const stamp = ++generation.current;
     uncertainAction.current = null;
     setBusy(true); setError(''); setPage(1); setReviewReason('');
     if (!recoverStatus) setJob(null);
     try {
-      const payload = { ...body, request_key: previousRun?.uncertain ? previousRun.key : requestKey(),
+      const payload = { ...body, request_key: requestKey(),
         ...(followUp && previous?.session_id ? { session_id: previous.session_id } : {}) };
-      if (dialogReceipt) dialogRun.current = startDialogJob(endpoint, payload, dialogReceipt(payload, account));
-      const next = await (dialogReceipt ? dialogRun.current.accepted : aiJson(endpoint, payload));
+      const next = await aiJson(endpoint, payload);
       if (generation.current === stamp) remember(next);
       return next;
     } catch (failure) {
       if (generation.current === stamp) {
-        if (dialogScoped && !dialogRun.current?.uncertain) dialogRun.current = null;
         if (recoverStatus && (!failure.status || failure.status >= 500)) {
           uncertainAction.current = { id: previous?.id, revision: previous?.revision };
         } else {
@@ -186,7 +168,7 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
         if (recoverStatus) refreshStatus();
       }
     }
-  }, [remember, recoverStatus, dialogScoped, dialogReceipt, account]);
+  }, [remember, recoverStatus]);
 
   function refreshStatus() {
     setStatus(previous => ({ ...previous, state: 'loading' }));
@@ -246,25 +228,17 @@ export default function useAIJob(feature, providerId = '', { latestEndpoint, pin
       ...(job.bulk && typeof extraCalls === 'number' ? { extra_calls: extraCalls } : {}) });
   }
   function pause() { return jobAction('pause', { run_number: job.cursor?.run_number ?? 0 }); }
-  async function cancel() {
-    if (!dialogScoped) return jobAction('cancel', cancelBody(job));
-    const stamp = generation.current;
-    setBusy(true);
-    try {
-      const next = await cancelDialogJob(dialogRun.current);
-      if (next && generation.current === stamp) remember(next);
-    } catch (failure) { if (generation.current === stamp) setError(failure.message); }
-    finally { if (generation.current === stamp) setBusy(false); }
+  function cancel() {
+    return jobAction('cancel', { revision: job.revision, run_number: job.cursor?.run_number ?? 0 });
   }
+
   function newSession() {
     generation.current += 1;
     current.current = null;
-    if (dialogScoped) { leaveDialogRun(); setBusy(false); }
-    else localStorage.removeItem(storageKey);
+    localStorage.removeItem(storageKey);
     setJob(null); setError(''); setPage(1);
   }
   async function reload() {
-    if (dialogScoped) { setError(''); refreshStatus(); return; }
     const stamp = generation.current;
     if (current.current?.id) {
       const next = await fetchJson(`/api/ai/jobs/${current.current.id}?page=${page}`);

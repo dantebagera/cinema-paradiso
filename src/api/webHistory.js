@@ -27,12 +27,6 @@ export function recordWebLaunch(target, choice) {
   }).catch(error => { failed(error); return null; });
 }
 
-export function saveWebCheckpoint(source, sequence, measurement) {
-  if (!source) return;
-  return post('progress', { ...source, sequence, ...measurement })
-    .then(result => { if (result.saved) changed(); }).catch(failed);
-}
-
 let openSequence = 0;
 let reservedPopup = null;
 
@@ -42,7 +36,7 @@ export function cancelPendingWebOpen() {
   reservedPopup = null;
 }
 
-async function openWebDestination(mode, resolve, opened, setStreamModal, restart) {
+async function openWebDestination(mode, resolve, opened, setStreamModal) {
   // Reserve the browser destination inside the original click for browsers that block delayed popups.
   cancelPendingWebOpen();
   const request = openSequence;
@@ -66,12 +60,9 @@ async function openWebDestination(mode, resolve, opened, setStreamModal, restart
       }
       return;
     }
-    const source = await opened();
+    await opened();
     if (request !== openSequence) return;
-    setStreamModal({ title, embedUrl: saved.url, mode: saved.mode, sandboxed: saved.sandboxed,
-      directItem: saved.mode === 'video' ? saved.item : null, savedSource: source,
-      originalDuration: saved.duration_ms,
-      initialPosition: restart ? 0 : saved.position_ms || 0, requestId: `web-open-${request}` });
+    setStreamModal({ title, embedUrl: saved.url, mode: saved.mode, sandboxed: saved.sandboxed, requestId: `web-open-${request}` });
   } catch (error) {
     if (request !== openSequence) return;
     reservedPopup?.close();
@@ -93,11 +84,10 @@ export function openWebEpisode(series, target, config, url, setStreamModal) {
     url, mode, sandboxed: config.tv_stream_sandboxed }), opened, setStreamModal);
 }
 
-export function reopenWebHistory(item, { restart = false } = {}, setStreamModal) {
+export function reopenWebHistory(item, setStreamModal) {
   const opened = async () => {
-    const entry = await post('opened', item.source);
+    await post('opened', item.source);
     changed();
-    return entry.source;
   };
-  return openWebDestination(item.open_mode, () => post('resolve', item.source), opened, setStreamModal, restart);
+  return openWebDestination(item.open_mode, () => post('resolve', item.source), opened, setStreamModal);
 }
